@@ -1,0 +1,814 @@
+// Q8_0 GEMV kernels for torchless: AVX2 + F16C + FMA, optional pthread pool.
+//
+// Two numeric paths:
+//   exact: 8-bit x  (Q8 x Q8 -> int32 via int8->int16 widen + vpmaddwd)
+//   fast : 6-bit x  (Q8 x Q6 -> int32 via vpmaddubsw on biased weights)
+//
+// A "batch" call fuses several matrices that share the same input vector
+// (e.g. Q/K/V, or gate/up), so x is quantized once and all rows are spread
+// over the thread pool in one dispatch.
+//
+// Build (macOS):
+//   clang -O3 -mavx2 -mf16c -mfma -dynamiclib -o libq8.dylib q8_gemv.c -lm -lpthread
+// Build (Linux):
+//   gcc -O3 -mavx2 -mf16c -mfma -shared -fPIC -o libq8.so q8_gemv.c -lm -lpthread
+
+#include <immintrin.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
+
+typedef struct __attribute__((packed)) {
+    uint16_t d;
+    int8_t qs[32];
+} block_q8_0;
+
+#ifndef R
+#define R 8
+#endif
+#ifndef Q8_PREFETCH
+#define Q8_PREFETCH 0
+#endif
+#define MAX_THREADS 32
+#define MAX_TENSORS 8
+
+static inline float f16_to_f32(uint16_t h) { return _cvtsh_ss(h); }
+
+static inline float hsum256_ps(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_hadd_ps(s, s);
+    s = _mm_hadd_ps(s, s);
+    return _mm_cvtss_f32(s);
+}
+
+// ---------------------------------------------------------------------------
+// x quantization (AVX2). qmax is 127 (exact) or 63 (fast).
+// lrintf semantics = round-to-nearest-even, same as _mm256_cvtps_epi32.
+// ---------------------------------------------------------------------------
+static void quantize_x(const float *x, int8_t *qx, float *xscale, int *xsum,
+                       int K, int qmax) {
+    const int nblk = K / 32;
+    const __m256 sign = _mm256_set1_ps(-0.0f);
+    const __m256i lo = _mm256_set1_epi32(-qmax);
+    const __m256i hi = _mm256_set1_epi32(qmax);
+    const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+
+    for (int b = 0; b < nblk; b++) {
+        const float *xb = x + b * 32;
+        __m256 v0 = _mm256_loadu_ps(xb + 0);
+        __m256 v1 = _mm256_loadu_ps(xb + 8);
+        __m256 v2 = _mm256_loadu_ps(xb + 16);
+        __m256 v3 = _mm256_loadu_ps(xb + 24);
+
+        __m256 a0 = _mm256_andnot_ps(sign, v0);
+        __m256 a1 = _mm256_andnot_ps(sign, v1);
+        __m256 a2 = _mm256_andnot_ps(sign, v2);
+        __m256 a3 = _mm256_andnot_ps(sign, v3);
+        __m256 am = _mm256_max_ps(_mm256_max_ps(a0, a1), _mm256_max_ps(a2, a3));
+        __m128 m = _mm_max_ps(_mm256_castps256_ps128(am), _mm256_extractf128_ps(am, 1));
+        m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+        m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+        float amax = _mm_cvtss_f32(m);
+        float scale = amax > 0.0f ? amax / (float)qmax : 1.0f;
+        float inv = 1.0f / scale;
+        xscale[b] = scale;
+
+        __m256 iv = _mm256_set1_ps(inv);
+        __m256i i0 = _mm256_cvtps_epi32(_mm256_mul_ps(v0, iv));
+        __m256i i1 = _mm256_cvtps_epi32(_mm256_mul_ps(v1, iv));
+        __m256i i2 = _mm256_cvtps_epi32(_mm256_mul_ps(v2, iv));
+        __m256i i3 = _mm256_cvtps_epi32(_mm256_mul_ps(v3, iv));
+        i0 = _mm256_min_epi32(_mm256_max_epi32(i0, lo), hi);
+        i1 = _mm256_min_epi32(_mm256_max_epi32(i1, lo), hi);
+        i2 = _mm256_min_epi32(_mm256_max_epi32(i2, lo), hi);
+        i3 = _mm256_min_epi32(_mm256_max_epi32(i3, lo), hi);
+
+        __m256i sum = _mm256_add_epi32(_mm256_add_epi32(i0, i1),
+                                       _mm256_add_epi32(i2, i3));
+        if (xsum) {
+            __m128 s = _mm_add_epi32(_mm256_castsi256_si128(sum),
+                                     _mm256_extracti128_si256(sum, 1));
+            s = _mm_hadd_epi32(s, s);
+            s = _mm_hadd_epi32(s, s);
+            xsum[b] = _mm_cvtsi128_si32(s);
+        }
+
+        __m256i p16a = _mm256_packs_epi32(i0, i1);
+        __m256i p16b = _mm256_packs_epi32(i2, i3);
+        __m256i p8 = _mm256_packs_epi16(p16a, p16b);
+        p8 = _mm256_permutevar8x32_epi32(p8, perm);
+        _mm256_storeu_si256((__m256i *)(qx + b * 32), p8);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Row kernels. `rows` is the row offset inside the matrix.
+// ---------------------------------------------------------------------------
+static inline void gemv_rows_exact(const block_q8_0 *w, const int8_t *qx,
+                                   const float *xscale, int row0, int rows,
+                                   int nblk, float *out) {
+    int n = 0;
+    for (; n + R <= rows; n += R) {
+        const block_q8_0 *r0 = w + (size_t)(row0 + n + 0) * nblk;
+        const block_q8_0 *r1 = w + (size_t)(row0 + n + 1) * nblk;
+        const block_q8_0 *r2 = w + (size_t)(row0 + n + 2) * nblk;
+        const block_q8_0 *r3 = w + (size_t)(row0 + n + 3) * nblk;
+        const block_q8_0 *r4 = w + (size_t)(row0 + n + 4) * nblk;
+        const block_q8_0 *r5 = w + (size_t)(row0 + n + 5) * nblk;
+        const block_q8_0 *r6 = w + (size_t)(row0 + n + 6) * nblk;
+        const block_q8_0 *r7 = w + (size_t)(row0 + n + 7) * nblk;
+        __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+        __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
+        __m256 acc4 = _mm256_setzero_ps(), acc5 = _mm256_setzero_ps();
+        __m256 acc6 = _mm256_setzero_ps(), acc7 = _mm256_setzero_ps();
+
+        for (int b = 0; b < nblk; b++) {
+            const __m256i x8 = _mm256_loadu_si256((const __m256i *)(qx + b * 32));
+            const __m256i xlo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(x8));
+            const __m256i xhi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(x8, 1));
+            const __m256 xs = _mm256_set1_ps(xscale[b]);
+
+#define EXACT_ROW(acc, rp)                                                      \
+    do {                                                                        \
+        const __m256i q8 = _mm256_loadu_si256((const __m256i *)((rp)[b].qs));   \
+        const __m256i qlo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(q8));   \
+        const __m256i qhi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(q8, 1)); \
+        const __m256i p = _mm256_add_epi32(_mm256_madd_epi16(qlo, xlo),         \
+                                            _mm256_madd_epi16(qhi, xhi));       \
+        const __m256 pf = _mm256_cvtepi32_ps(p);                                \
+        const __m256 s = _mm256_mul_ps(_mm256_set1_ps(f16_to_f32((rp)[b].d)), xs); \
+        (acc) = _mm256_fmadd_ps(pf, s, (acc));                                  \
+    } while (0)
+
+            EXACT_ROW(acc0, r0);
+            EXACT_ROW(acc1, r1);
+            EXACT_ROW(acc2, r2);
+            EXACT_ROW(acc3, r3);
+            EXACT_ROW(acc4, r4);
+            EXACT_ROW(acc5, r5);
+            EXACT_ROW(acc6, r6);
+            EXACT_ROW(acc7, r7);
+#undef EXACT_ROW
+        }
+        out[row0 + n + 0] = hsum256_ps(acc0);
+        out[row0 + n + 1] = hsum256_ps(acc1);
+        out[row0 + n + 2] = hsum256_ps(acc2);
+        out[row0 + n + 3] = hsum256_ps(acc3);
+        out[row0 + n + 4] = hsum256_ps(acc4);
+        out[row0 + n + 5] = hsum256_ps(acc5);
+        out[row0 + n + 6] = hsum256_ps(acc6);
+        out[row0 + n + 7] = hsum256_ps(acc7);
+    }
+    for (; n < rows; n++) {
+        const block_q8_0 *rp = w + (size_t)(row0 + n) * nblk;
+        __m256 acc = _mm256_setzero_ps();
+        for (int b = 0; b < nblk; b++) {
+            const __m256i x8 = _mm256_loadu_si256((const __m256i *)(qx + b * 32));
+            const __m256i xlo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(x8));
+            const __m256i xhi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(x8, 1));
+            const __m256 xs = _mm256_set1_ps(xscale[b]);
+            const __m256i q8 = _mm256_loadu_si256((const __m256i *)(rp[b].qs));
+            const __m256i qlo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(q8));
+            const __m256i qhi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(q8, 1));
+            const __m256i p = _mm256_add_epi32(_mm256_madd_epi16(qlo, xlo),
+                                                _mm256_madd_epi16(qhi, xhi));
+            const __m256 pf = _mm256_cvtepi32_ps(p);
+            const __m256 s = _mm256_mul_ps(_mm256_set1_ps(f16_to_f32(rp[b].d)), xs);
+            acc = _mm256_fmadd_ps(pf, s, acc);
+        }
+        out[row0 + n] = hsum256_ps(acc);
+    }
+}
+
+// 8-bit x via psignb+vpmaddubsw (no VNNI needed), exact int8 arithmetic:
+//   ax = |x|, sy = y * sign(x)  ->  maddubs(ax, sy) == x*y pairwise.
+static inline __m256 mul_sum_i8_pairs_float(const __m256i x, const __m256i y) {
+    const __m256i ax = _mm256_sign_epi8(x, x);
+    const __m256i sy = _mm256_sign_epi8(y, x);
+    const __m256i p16 = _mm256_maddubs_epi16(ax, sy);
+    const __m256i p32 = _mm256_madd_epi16(p16, _mm256_set1_epi16(1));
+    return _mm256_cvtepi32_ps(p32);
+}
+
+static inline void gemv_rows_fast(const block_q8_0 *w, const int8_t *qx,
+                                  const float *xscale, int row0, int rows,
+                                  int nblk, float *out) {
+    int n = 0;
+    for (; n + R <= rows; n += R) {
+        const block_q8_0 *r0 = w + (size_t)(row0 + n + 0) * nblk;
+        const block_q8_0 *r1 = w + (size_t)(row0 + n + 1) * nblk;
+        const block_q8_0 *r2 = w + (size_t)(row0 + n + 2) * nblk;
+        const block_q8_0 *r3 = w + (size_t)(row0 + n + 3) * nblk;
+        const block_q8_0 *r4 = w + (size_t)(row0 + n + 4) * nblk;
+        const block_q8_0 *r5 = w + (size_t)(row0 + n + 5) * nblk;
+        const block_q8_0 *r6 = w + (size_t)(row0 + n + 6) * nblk;
+        const block_q8_0 *r7 = w + (size_t)(row0 + n + 7) * nblk;
+        __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+        __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
+        __m256 acc4 = _mm256_setzero_ps(), acc5 = _mm256_setzero_ps();
+        __m256 acc6 = _mm256_setzero_ps(), acc7 = _mm256_setzero_ps();
+
+        for (int b = 0; b < nblk; b++) {
+            const __m256i x8 = _mm256_loadu_si256((const __m256i *)(qx + b * 32));
+            const __m256 xs = _mm256_set1_ps(xscale[b]);
+#if Q8_PREFETCH
+            if (b + 2 < nblk) {
+                _mm_prefetch((const char *)(r0[b + 2].qs), _MM_HINT_T0);
+                _mm_prefetch((const char *)(r1[b + 2].qs), _MM_HINT_T0);
+                _mm_prefetch((const char *)(r2[b + 2].qs), _MM_HINT_T0);
+                _mm_prefetch((const char *)(r3[b + 2].qs), _MM_HINT_T0);
+                _mm_prefetch((const char *)(r4[b + 2].qs), _MM_HINT_T0);
+                _mm_prefetch((const char *)(r5[b + 2].qs), _MM_HINT_T0);
+                _mm_prefetch((const char *)(r6[b + 2].qs), _MM_HINT_T0);
+                _mm_prefetch((const char *)(r7[b + 2].qs), _MM_HINT_T0);
+            }
+#endif
+
+#define FAST_ROW(acc, rp)                                                       \
+    do {                                                                        \
+        const __m256i q8 = _mm256_loadu_si256((const __m256i *)((rp)[b].qs));   \
+        const __m256 pf = mul_sum_i8_pairs_float(x8, q8);                       \
+        const __m256 s = _mm256_mul_ps(_mm256_set1_ps(f16_to_f32((rp)[b].d)), xs); \
+        (acc) = _mm256_fmadd_ps(pf, s, (acc));                                  \
+    } while (0)
+
+            FAST_ROW(acc0, r0);
+            FAST_ROW(acc1, r1);
+            FAST_ROW(acc2, r2);
+            FAST_ROW(acc3, r3);
+            FAST_ROW(acc4, r4);
+            FAST_ROW(acc5, r5);
+            FAST_ROW(acc6, r6);
+            FAST_ROW(acc7, r7);
+#undef FAST_ROW
+        }
+        out[row0 + n + 0] = hsum256_ps(acc0);
+        out[row0 + n + 1] = hsum256_ps(acc1);
+        out[row0 + n + 2] = hsum256_ps(acc2);
+        out[row0 + n + 3] = hsum256_ps(acc3);
+        out[row0 + n + 4] = hsum256_ps(acc4);
+        out[row0 + n + 5] = hsum256_ps(acc5);
+        out[row0 + n + 6] = hsum256_ps(acc6);
+        out[row0 + n + 7] = hsum256_ps(acc7);
+    }
+    for (; n < rows; n++) {
+        const block_q8_0 *rp = w + (size_t)(row0 + n) * nblk;
+        __m256 acc = _mm256_setzero_ps();
+        for (int b = 0; b < nblk; b++) {
+            const __m256i x8 = _mm256_loadu_si256((const __m256i *)(qx + b * 32));
+            const __m256i q8 = _mm256_loadu_si256((const __m256i *)(rp[b].qs));
+            const __m256 pf = mul_sum_i8_pairs_float(x8, q8);
+            const __m256 s = _mm256_mul_ps(_mm256_set1_ps(f16_to_f32(rp[b].d)),
+                                           _mm256_set1_ps(xscale[b]));
+            acc = _mm256_fmadd_ps(pf, s, acc);
+        }
+        out[row0 + n] = hsum256_ps(acc);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Thread pool
+// ---------------------------------------------------------------------------
+typedef struct {
+    const block_q8_0 *w[MAX_TENSORS];
+    float *out[MAX_TENSORS];
+    int rows[MAX_TENSORS];
+    int prefix[MAX_TENSORS + 1];
+    int nt;
+    int nblk;
+    int total;
+    const int8_t *qx;
+    const float *xscale;
+    const int *xsum;
+    int fast;
+} job_t;
+
+static job_t g_job;
+static pthread_t g_threads[MAX_THREADS];
+static int g_nworkers = 0;          // spawned workers (excluding caller)
+static int g_nthreads = 0;          // total incl. caller
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_cv_work = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t g_cv_done = PTHREAD_COND_INITIALIZER;
+static unsigned long g_gen = 0;
+static int g_done = 0;
+static int g_stop = 0;
+static __thread int g_worker_id = -1;
+
+// Shared scratch for quantized x (owned by the calling thread).
+static int8_t *g_qx = NULL;
+static float *g_xscale = NULL;
+static int *g_xsum = NULL;
+static size_t g_scratch_k = 0;
+
+static void run_range(int lo, int hi) {
+    const job_t *j = &g_job;
+    for (int t = 0; t < j->nt; t++) {
+        int p = j->prefix[t];
+        int a = lo > p ? lo : p;
+        int e = p + j->rows[t];
+        int b = hi < e ? hi : e;
+        if (a >= b) continue;
+        if (j->fast)
+            gemv_rows_fast(j->w[t], j->qx, j->xscale,
+                           a - p, b - a, j->nblk, j->out[t]);
+        else
+            gemv_rows_exact(j->w[t], j->qx, j->xscale,
+                            a - p, b - a, j->nblk, j->out[t]);
+    }
+}
+
+static inline int chunk_size(int total, int workers) {
+    int c = (total + workers) / (workers + 1);
+    c = (c + R - 1) / R * R;
+    return c < R ? R : c;
+}
+
+static void *worker_main(void *arg) {
+    int id = (int)(intptr_t)arg;
+    unsigned long seen = 0;
+    for (;;) {
+        // Fast path: spin briefly for the next job (decode runs back-to-back).
+        int idle = 0;
+        while (__atomic_load_n(&g_gen, __ATOMIC_ACQUIRE) == seen) {
+            if (__atomic_load_n(&g_stop, __ATOMIC_RELAXED)) return NULL;
+            _mm_pause();
+            if (++idle > 200000) break;
+        }
+        if (__atomic_load_n(&g_gen, __ATOMIC_ACQUIRE) == seen) {
+            // Slow path: block until the next job.
+            pthread_mutex_lock(&g_mu);
+            while (!g_stop && g_gen == seen) pthread_cond_wait(&g_cv_work, &g_mu);
+            if (g_stop) { pthread_mutex_unlock(&g_mu); return NULL; }
+            pthread_mutex_unlock(&g_mu);
+        }
+        seen = __atomic_load_n(&g_gen, __ATOMIC_ACQUIRE);
+
+        int chunk = chunk_size(g_job.total, g_nworkers);
+        int lo = id * chunk;
+        int hi = lo + chunk;
+        if (hi > g_job.total) hi = g_job.total;
+        if (lo < hi) run_range(lo, hi);
+
+        __atomic_add_fetch(&g_done, 1, __ATOMIC_ACQ_REL);
+    }
+}
+
+static int default_threads(void) {
+#if defined(__APPLE__)
+    int n = 0;
+    size_t sz = sizeof(n);
+    if (sysctlbyname("hw.physicalcpu", &n, &sz, NULL, 0) == 0 && n > 0)
+        return n;
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n > 0) return (int)n;
+#endif
+    return 1;
+}
+
+static void pool_shutdown(void) {
+    if (g_nthreads == 0) return;
+    pthread_mutex_lock(&g_mu);
+    g_stop = 1;
+    pthread_cond_broadcast(&g_cv_work);
+    pthread_mutex_unlock(&g_mu);
+    for (int i = 0; i < g_nworkers; i++) pthread_join(g_threads[i], NULL);
+    pthread_mutex_lock(&g_mu);
+    g_stop = 0;
+    g_nthreads = 0;
+    g_nworkers = 0;
+    g_gen = 0;
+    g_done = 0;
+    pthread_mutex_unlock(&g_mu);
+}
+
+void q8_set_threads(int n) {
+    if (n <= 0) n = default_threads();
+    if (n > MAX_THREADS) n = MAX_THREADS;
+    pool_shutdown();
+    if (n == 1) { g_nthreads = 1; g_nworkers = 0; return; }
+    g_nthreads = n;
+    g_nworkers = n - 1;
+    for (int i = 0; i < g_nworkers; i++) {
+        if (pthread_create(&g_threads[i], NULL, worker_main,
+                           (void *)(intptr_t)(i + 1)) != 0) {
+            g_nworkers = i;
+            g_nthreads = i + 1;
+            break;
+        }
+    }
+}
+
+int q8_threads(void) {
+    if (g_nthreads == 0) q8_set_threads(0);
+    return g_nthreads;
+}
+
+static void ensure_scratch(int K) {
+    if ((size_t)K > g_scratch_k) {
+        free(g_qx); free(g_xscale); free(g_xsum);
+        size_t nblk = (size_t)K / 32 + 1;
+        void *p = NULL;
+        if (posix_memalign(&p, 64, (size_t)K + 64) != 0) abort();
+        g_qx = (int8_t *)p;
+        if (posix_memalign(&p, 64, nblk * sizeof(float)) != 0) abort();
+        g_xscale = (float *)p;
+        if (posix_memalign(&p, 64, nblk * sizeof(int)) != 0) abort();
+        g_xsum = (int *)p;
+        g_scratch_k = (size_t)K;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dispatcher
+// ---------------------------------------------------------------------------
+static void dispatch(const void *const *ws, const int *ns, int nt,
+                     const float *x, int K, float *const *outs, int fast) {
+    if (g_nthreads == 0) q8_set_threads(0);
+    ensure_scratch(K);
+    quantize_x(x, g_qx, g_xscale, NULL, K, 127);
+
+    job_t *j = &g_job;
+    j->nt = nt;
+    j->nblk = K / 32;
+    j->qx = g_qx;
+    j->xscale = g_xscale;
+    j->xsum = g_xsum;
+    j->fast = fast;
+    int total = 0;
+    for (int t = 0; t < nt; t++) {
+        j->w[t] = (const block_q8_0 *)ws[t];
+        j->out[t] = outs[t];
+        j->rows[t] = ns[t];
+        j->prefix[t] = total;
+        total += ns[t];
+    }
+    j->prefix[nt] = total;
+    j->total = total;
+
+    if (g_nworkers == 0 || total < 256) {
+        run_range(0, total);
+        return;
+    }
+
+    __atomic_store_n(&g_done, 0, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&g_mu);
+    __atomic_add_fetch(&g_gen, 1, __ATOMIC_ACQ_REL);
+    pthread_cond_broadcast(&g_cv_work);
+    pthread_mutex_unlock(&g_mu);
+
+    // Caller owns chunk 0; worker i owns chunk i (i >= 1).
+    int chunk = chunk_size(total, g_nworkers);
+    int hi = chunk < total ? chunk : total;
+    run_range(0, hi);
+
+    int spins = 0;
+    while (__atomic_load_n(&g_done, __ATOMIC_ACQUIRE) < g_nworkers) {
+        _mm_pause();
+        if (++spins > 2000000) break;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+void q8_gemv_exact(const void *w, const float *x, int N, int K, float *out) {
+    const void *ws[1] = {w};
+    float *outs[1] = {out};
+    dispatch(ws, &N, 1, x, K, outs, 0);
+}
+
+void q8_gemv_fast(const void *w, const float *x, int N, int K, float *out) {
+    const void *ws[1] = {w};
+    float *outs[1] = {out};
+    dispatch(ws, &N, 1, x, K, outs, 1);
+}
+
+void q8_gemv_batch(const void *const *ws, const int *ns, int nt,
+                   const float *x, int K, float *const *outs, int fast) {
+    dispatch(ws, ns, nt, x, K, outs, fast);
+}
+
+// ===========================================================================
+// Full single-token decode forward (T=1): everything in C.
+// Removes Python/numpy glue from the hot path.
+// ===========================================================================
+#define Q8_MAX_LAYERS 64
+
+typedef struct {
+    const float *attn_norm, *ffn_norm;
+    const void *wq, *wk, *wv, *wo, *wg, *wu, *wd;
+    const float *bq, *bk, *bv, *bo, *bg, *bu, *bd;
+    int nq, nk, nv, nff;
+} q8_layer;
+
+typedef struct {
+    int n_embd, n_heads, n_kv, head_dim, n_rot, n_vocab, n_layers, n_ff;
+    int group, kv_dim, cap, len;
+    float eps, freq_base;
+    const void *tok_emb;
+    const float *out_norm;
+    q8_layer L[Q8_MAX_LAYERS];
+    float *kcache, *vcache;      // [n_layers][cap][kv_dim]
+    float *h, *hh, *q, *k, *v, *attn, *proj;
+    float *gate, *up, *act, *logits;
+    float *rope_cos, *rope_sin;
+    int rope_cap;
+} q8_ctx;
+
+static float *xmalloc_f32(size_t n) {
+    void *p = NULL;
+    if (posix_memalign(&p, 64, (n + 15) / 16 * 16 * sizeof(float)) != 0) abort();
+    memset(p, 0, (n + 15) / 16 * 16 * sizeof(float));
+    return (float *)p;
+}
+
+q8_ctx *q8_ctx_create(int n_embd, int n_heads, int n_kv, int n_rot, int n_vocab,
+                      int n_layers, int n_ff, float eps, float freq_base, int cap) {
+    if (n_layers > Q8_MAX_LAYERS) return NULL;
+    q8_ctx *c = (q8_ctx *)calloc(1, sizeof(q8_ctx));
+    if (!c) return NULL;
+    c->n_embd = n_embd;
+    c->n_heads = n_heads;
+    c->n_kv = n_kv;
+    c->n_rot = n_rot;
+    c->n_vocab = n_vocab;
+    c->n_layers = n_layers;
+    c->n_ff = n_ff;
+    c->eps = eps;
+    c->freq_base = freq_base;
+    c->head_dim = n_embd / n_heads;
+    c->group = n_kv > 0 ? n_heads / n_kv : 1;
+    c->kv_dim = n_kv * c->head_dim;
+    c->cap = cap > 0 ? cap : 2048;
+    c->len = 0;
+    size_t kvn = (size_t)n_layers * c->cap * c->kv_dim;
+    c->kcache = xmalloc_f32(kvn);
+    c->vcache = xmalloc_f32(kvn);
+    c->h = xmalloc_f32(n_embd);
+    c->hh = xmalloc_f32(n_embd);
+    c->q = xmalloc_f32(n_embd);
+    c->k = xmalloc_f32(c->kv_dim);
+    c->v = xmalloc_f32(c->kv_dim);
+    c->attn = xmalloc_f32(n_embd);
+    c->proj = xmalloc_f32(n_embd);
+    int nff = n_ff > 0 ? n_ff : n_embd;
+    c->gate = xmalloc_f32(nff);
+    c->up = xmalloc_f32(nff);
+    c->act = xmalloc_f32(nff);
+    c->logits = xmalloc_f32(n_vocab);
+    return c;
+}
+
+void q8_ctx_free(q8_ctx *c) {
+    if (!c) return;
+    free(c->kcache); free(c->vcache);
+    free(c->h); free(c->hh); free(c->q); free(c->k); free(c->v);
+    free(c->attn); free(c->proj); free(c->gate); free(c->up); free(c->act);
+    free(c->logits); free(c->rope_cos); free(c->rope_sin);
+    free(c);
+}
+
+void q8_ctx_set_layer(q8_ctx *c, int i,
+                      const void *wq, const void *wk, const void *wv, const void *wo,
+                      const void *wg, const void *wu, const void *wd,
+                      const float *bq, const float *bk, const float *bv, const float *bo,
+                      const float *bg, const float *bu, const float *bd,
+                      int nq, int nk, int nv, int nff,
+                      const float *attn_norm, const float *ffn_norm) {
+    if (!c || i < 0 || i >= c->n_layers) return;
+    q8_layer *L = &c->L[i];
+    L->wq = wq; L->wk = wk; L->wv = wv; L->wo = wo;
+    L->wg = wg; L->wu = wu; L->wd = wd;
+    L->bq = bq; L->bk = bk; L->bv = bv; L->bo = bo;
+    L->bg = bg; L->bu = bu; L->bd = bd;
+    L->nq = nq; L->nk = nk; L->nv = nv; L->nff = nff;
+    L->attn_norm = attn_norm;
+    L->ffn_norm = ffn_norm;
+}
+
+void q8_ctx_set_embed(q8_ctx *c, const void *tok_emb, const float *out_norm) {
+    if (!c) return;
+    c->tok_emb = tok_emb;
+    c->out_norm = out_norm;
+}
+
+void q8_ctx_reset(q8_ctx *c) {
+    if (c) c->len = 0;
+}
+
+int q8_ctx_len(const q8_ctx *c) { return c ? c->len : 0; }
+float *q8_ctx_logits(q8_ctx *c) { return c ? c->logits : NULL; }
+
+// -- small AVX2 helpers -----------------------------------------------------
+static void rms_norm_f32(const float *x, const float *w, float *out, int n, float eps) {
+    __m256 acc = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 v = _mm256_loadu_ps(x + i);
+        acc = _mm256_fmadd_ps(v, v, acc);
+    }
+    float ss = hsum256_ps(acc);
+    for (; i < n; i++) ss += x[i] * x[i];
+    float r = 1.0f / sqrtf(ss / (float)n + eps);
+    __m256 rv = _mm256_set1_ps(r);
+    i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 v = _mm256_loadu_ps(x + i);
+        __m256 wv = _mm256_loadu_ps(w + i);
+        _mm256_storeu_ps(out + i, _mm256_mul_ps(_mm256_mul_ps(v, rv), wv));
+    }
+    for (; i < n; i++) out[i] = x[i] * r * w[i];
+}
+
+static void ensure_rope(q8_ctx *c, int need) {
+    if (c->rope_cap >= need) return;
+    int size = need < 256 ? 256 : need;
+    free(c->rope_cos); free(c->rope_sin);
+    c->rope_cos = xmalloc_f32((size_t)size * (c->n_rot / 2));
+    c->rope_sin = xmalloc_f32((size_t)size * (c->n_rot / 2));
+    int half = c->n_rot / 2;
+    for (int p = 0; p < size; p++) {
+        for (int j = 0; j < half; j++) {
+            double ang = (double)p * pow((double)c->freq_base, -2.0 * (double)j / (double)c->n_rot);
+            c->rope_cos[(size_t)p * half + j] = (float)cos(ang);
+            c->rope_sin[(size_t)p * half + j] = (float)sin(ang);
+        }
+    }
+    c->rope_cap = size;
+}
+
+static void rope_apply(q8_ctx *c, float *x, int nheads, int pos) {
+    if (c->n_rot <= 0 || c->n_rot != c->head_dim) return;
+    ensure_rope(c, pos + 1);
+    int half = c->n_rot / 2;
+    const float *cs = c->rope_cos + (size_t)pos * half;
+    const float *sn = c->rope_sin + (size_t)pos * half;
+    for (int h = 0; h < nheads; h++) {
+        float *xh = x + (size_t)h * c->head_dim;
+        for (int j = 0; j < half; j++) {
+            float e = xh[2 * j], o = xh[2 * j + 1];
+            xh[2 * j] = e * cs[j] - o * sn[j];
+            xh[2 * j + 1] = e * sn[j] + o * cs[j];
+        }
+    }
+}
+
+static inline float dot_f32(const float *a, const float *b, int n) {
+    __m256 acc = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= n; i += 8)
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc);
+    float s = hsum256_ps(acc);
+    for (; i < n; i++) s += a[i] * b[i];
+    return s;
+}
+
+static void attention(q8_ctx *c, int layer, int pos) {
+    const int hd = c->head_dim, nh = c->n_heads, nkv = c->n_kv, g = c->group;
+    const int L = pos + 1;
+    const float *kc = c->kcache + (size_t)layer * c->cap * c->kv_dim;
+    const float *vc = c->vcache + (size_t)layer * c->cap * c->kv_dim;
+    const float scale = 1.0f / sqrtf((float)hd);
+    float *scores = (float *)alloca((size_t)L * sizeof(float));
+    for (int h = 0; h < nh; h++) {
+        int kv = h / g;
+        const float *qh = c->q + (size_t)h * hd;
+        const float *kbase = kc + (size_t)kv * hd;
+        float mx = -INFINITY;
+        for (int l = 0; l < L; l++) {
+            float s = dot_f32(kbase + (size_t)l * c->kv_dim, qh, hd) * scale;
+            scores[l] = s;
+            if (s > mx) mx = s;
+        }
+        float sum = 0.0f;
+        for (int l = 0; l < L; l++) {
+            float e = expf(scores[l] - mx);
+            scores[l] = e;
+            sum += e;
+        }
+        float inv = 1.0f / sum;
+        float *oh = c->attn + (size_t)h * hd;
+        memset(oh, 0, (size_t)hd * sizeof(float));
+        const float *vbase = vc + (size_t)kv * hd;
+        for (int l = 0; l < L; l++) {
+            float w = scores[l] * inv;
+            const float *vl = vbase + (size_t)l * c->kv_dim;
+            for (int j = 0; j < hd; j++) oh[j] += w * vl[j];
+        }
+    }
+}
+
+// Add bias (if any) to v[0..n).
+static inline void add_bias(float *v, const float *b, int n) {
+    if (!b) return;
+    for (int i = 0; i < n; i++) v[i] += b[i];
+}
+
+int q8_forward(q8_ctx *c, int token, int pos) {
+    if (!c || pos < 0 || pos >= c->cap) return -1;
+    if (token < 0 || token >= c->n_vocab) return -1;
+    if (g_nthreads == 0) q8_set_threads(0);
+
+    const int n_embd = c->n_embd;
+    const int kv_dim = c->kv_dim;
+
+    // 1. Embedding row (Q8_0 -> fp32), exact dequant.
+    {
+        const block_q8_0 *row = (const block_q8_0 *)c->tok_emb + (size_t)token * (n_embd / 32);
+        for (int b = 0; b < n_embd / 32; b++) {
+            float d = f16_to_f32(row[b].d);
+            for (int j = 0; j < 32; j++) c->h[b * 32 + j] = d * (float)row[b].qs[j];
+        }
+    }
+
+    for (int li = 0; li < c->n_layers; li++) {
+        const q8_layer *L = &c->L[li];
+        float *kc = c->kcache + (size_t)li * c->cap * kv_dim;
+        float *vc = c->vcache + (size_t)li * c->cap * kv_dim;
+
+        // 2. attn norm + QKV (one fused dispatch)
+        rms_norm_f32(c->h, L->attn_norm, c->hh, n_embd, c->eps);
+        {
+            const void *ws[3] = {L->wq, L->wk, L->wv};
+            int ns[3] = {L->nq, L->nk, L->nv};
+            float *outs[3] = {c->q, c->k, c->v};
+            dispatch(ws, ns, 3, c->hh, n_embd, outs, 1);
+        }
+        add_bias(c->q, L->bq, L->nq);
+        add_bias(c->k, L->bk, L->nk);
+        add_bias(c->v, L->bv, L->nv);
+
+        // 3. RoPE + KV append
+        rope_apply(c, c->q, c->n_heads, pos);
+        rope_apply(c, c->k, c->n_kv, pos);
+        memcpy(kc + (size_t)pos * kv_dim, c->k, (size_t)kv_dim * sizeof(float));
+        memcpy(vc + (size_t)pos * kv_dim, c->v, (size_t)kv_dim * sizeof(float));
+
+        // 4. GQA attention
+        attention(c, li, pos);
+
+        // 5. output projection + residual
+        {
+            const void *ws[1] = {L->wo};
+            int ns[1] = {L->nq};
+            float *outs[1] = {c->proj};
+            dispatch(ws, ns, 1, c->attn, n_embd, outs, 1);
+        }
+        add_bias(c->proj, L->bo, n_embd);
+        for (int i = 0; i < n_embd; i++) c->h[i] += c->proj[i];
+
+        // 6. ffn norm + gate/up (one fused dispatch)
+        rms_norm_f32(c->h, L->ffn_norm, c->hh, n_embd, c->eps);
+        {
+            const void *ws[2] = {L->wg, L->wu};
+            int ns[2] = {L->nff, L->nff};
+            float *outs[2] = {c->gate, c->up};
+            dispatch(ws, ns, 2, c->hh, n_embd, outs, 1);
+        }
+        add_bias(c->gate, L->bg, L->nff);
+        add_bias(c->up, L->bu, L->nff);
+        for (int i = 0; i < L->nff; i++) {
+            float gv = c->gate[i];
+            c->act[i] = (gv / (1.0f + expf(-gv))) * c->up[i];
+        }
+
+        // 7. down projection + residual
+        {
+            const void *ws[1] = {L->wd};
+            int ns[1] = {n_embd};
+            float *outs[1] = {c->proj};
+            dispatch(ws, ns, 1, c->act, L->nff, outs, 1);
+        }
+        add_bias(c->proj, L->bd, n_embd);
+        for (int i = 0; i < n_embd; i++) c->h[i] += c->proj[i];
+    }
+
+    // 8. final norm + logits
+    rms_norm_f32(c->h, c->out_norm, c->hh, n_embd, c->eps);
+    {
+        const void *ws[1] = {c->tok_emb};
+        int ns[1] = {c->n_vocab};
+        float *outs[1] = {c->logits};
+        dispatch(ws, ns, 1, c->hh, n_embd, outs, 1);
+    }
+
+    c->len = pos + 1;
+
+    int best = 0;
+    float bv = c->logits[0];
+    for (int i = 1; i < c->n_vocab; i++) {
+        if (c->logits[i] > bv) { bv = c->logits[i]; best = i; }
+    }
+    return best;
+}
