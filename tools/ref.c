@@ -55,10 +55,13 @@ int main(int argc, char ** argv) {
         llama_token * ids = malloc(sizeof(llama_token) * n);
         for (int i = 0; i < n; i++) ids[i] = atoi(argv[4 + i]);
         struct llama_model * m = load(path);
-        struct llama_context * c = ctx_for(m, n + 8);
+        // A small n_ctx and an absolute output index make llama.cpp return
+        // stale logits for some architectures; use a roomy ctx + last output.
+        struct llama_context * c = ctx_for(m, n + 256);
         struct llama_batch b = llama_batch_get_one(ids, n);
         if (llama_decode(c, b) != 0) { fprintf(stderr, "decode failed\n"); return 1; }
-        const float * logits = llama_get_logits_ith(c, n - 1);
+        const float * logits = llama_get_logits_ith(c, -1);
+        if (!logits) { fprintf(stderr, "null logits\n"); return 1; }
         int nv = llama_vocab_n_tokens(llama_model_get_vocab(m));
         FILE * f = fopen(out, "wb");
         fwrite(logits, sizeof(float), nv, f);
@@ -75,9 +78,15 @@ int main(int argc, char ** argv) {
         for (int i = 0; i < n; i++) ids[i] = atoi(argv[4 + i]);
         struct llama_model * m = load(path);
         struct llama_context * c = ctx_for(m, n + 8);
-        struct llama_batch b = llama_batch_get_one(ids, n);
-        // mark last token for embedding output
-        b.logits[n - 1] = 1;
+        struct llama_batch b = llama_batch_init(n, 0, 1);
+        for (int i = 0; i < n; i++) {
+            b.token[i] = ids[i];
+            b.pos[i] = i;
+            b.n_seq_id[i] = 1;
+            b.seq_id[i][0] = 0;
+            b.logits[i] = (i == n - 1);
+        }
+        b.n_tokens = n;
         if (llama_decode(c, b) != 0) { fprintf(stderr, "decode failed\n"); return 1; }
         const float * h = llama_get_embeddings_ith(c, n - 1);
         int n_embd = llama_model_n_embd(m);
@@ -107,6 +116,32 @@ int main(int argc, char ** argv) {
         fwrite(h, sizeof(float), n_embd, f);
         fclose(f);
         fprintf(stderr, "wrote %d layer %d input floats\n", n_embd, lid);
+        return 0;
+    }
+
+    if (strcmp(mode, "dumptext") == 0) {
+        // usage: ref dumptext <model> <out.bin> <n_ctx> <text>
+        const char * out = argv[3];
+        int n_ctx = atoi(argv[4]);
+        const char * text = argv[5];
+        struct llama_model * m = load(path);
+        const struct llama_vocab * v = llama_model_get_vocab(m);
+        int cap = (int)strlen(text) * 4 + 64;
+        int32_t * ids = malloc(sizeof(int32_t) * cap);
+        int n = llama_tokenize(v, text, (int32_t)strlen(text), ids, cap, true, true);
+        if (n < 0) { fprintf(stderr, "tokenize needs %d\n", -n); return 1; }
+        fprintf(stderr, "ids:");
+        for (int i = 0; i < n; i++) fprintf(stderr, " %d", ids[i]);
+        fprintf(stderr, "\n");
+        struct llama_context * c = ctx_for(m, n_ctx);
+        if (llama_decode(c, llama_batch_get_one(ids, n)) != 0) { fprintf(stderr, "decode failed\n"); return 1; }
+        const float * logits = llama_get_logits_ith(c, -1);
+        if (!logits) { fprintf(stderr, "null logits\n"); return 1; }
+        int nv = llama_vocab_n_tokens(v);
+        FILE * f = fopen(out, "wb");
+        fwrite(logits, sizeof(float), nv, f);
+        fclose(f);
+        fprintf(stderr, "wrote %d logits\n", nv);
         return 0;
     }
 

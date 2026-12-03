@@ -185,6 +185,19 @@ class GGUF:
         q = np.ascontiguousarray(buf["qs"]).reshape(rows, cols)
         return d, q
 
+    def dequant_row(self, name: str, row: int) -> np.ndarray:
+        """Dequantize a single row of a 2-D Q8_0 tensor (no full-table copy)."""
+        info = self.tensors[name]
+        if info["type"] != "Q8_0":
+            raise GGUFError(f"{name} is {info['type']}, not Q8_0")
+        rows, cols = info["shape"]
+        if not 0 <= row < rows:
+            raise GGUFError(f"{name}: row {row} out of range ({rows})")
+        nblk = cols // 32
+        start = row * nblk * 34
+        buf = self.raw(name)[start:start + nblk * 34].view(_Q8_0_BLOCK)
+        return (buf["d"].astype(np.float32)[:, None] * buf["qs"].astype(np.float32)).reshape(cols)
+
     def dequant(self, name: str) -> np.ndarray:
         """Dequantize a whole tensor to float32."""
         info = self.tensors[name]

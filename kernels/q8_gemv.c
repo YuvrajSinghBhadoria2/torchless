@@ -359,7 +359,12 @@ static void *worker_main(void *arg) {
         if (hi > g_job.total) hi = g_job.total;
         if (lo < hi) run_range(lo, hi);
 
-        __atomic_add_fetch(&g_done, 1, __ATOMIC_ACQ_REL);
+        int d = __atomic_add_fetch(&g_done, 1, __ATOMIC_ACQ_REL);
+        if (d == g_nworkers) {
+            pthread_mutex_lock(&g_mu);
+            pthread_cond_signal(&g_cv_done);
+            pthread_mutex_unlock(&g_mu);
+        }
     }
 }
 
@@ -472,10 +477,14 @@ static void dispatch(const void *const *ws, const int *ns, int nt,
     int hi = chunk < total ? chunk : total;
     run_range(0, hi);
 
+    // Spin briefly for the common (decode) case, then block. Never proceed
+    // with partial results just because a worker got descheduled.
     int spins = 0;
     while (__atomic_load_n(&g_done, __ATOMIC_ACQUIRE) < g_nworkers) {
-        _mm_pause();
-        if (++spins > 2000000) break;
+        if (++spins < 100000) { _mm_pause(); continue; }
+        pthread_mutex_lock(&g_mu);
+        while (g_done < g_nworkers) pthread_cond_wait(&g_cv_done, &g_mu);
+        pthread_mutex_unlock(&g_mu);
     }
 }
 
@@ -517,6 +526,7 @@ typedef struct {
     int group, kv_dim, cap, len;
     float eps, freq_base;
     const void *tok_emb;
+    const void *out_w;          // LM head (== tok_emb when tied)
     const float *out_norm;
     q8_layer L[Q8_MAX_LAYERS];
     float *kcache, *vcache;      // [n_layers][cap][kv_dim]
@@ -597,9 +607,11 @@ void q8_ctx_set_layer(q8_ctx *c, int i,
     L->ffn_norm = ffn_norm;
 }
 
-void q8_ctx_set_embed(q8_ctx *c, const void *tok_emb, const float *out_norm) {
+void q8_ctx_set_embed(q8_ctx *c, const void *tok_emb, const void *out_w,
+                      const float *out_norm) {
     if (!c) return;
     c->tok_emb = tok_emb;
+    c->out_w = out_w ? out_w : tok_emb;
     c->out_norm = out_norm;
 }
 
@@ -609,6 +621,8 @@ void q8_ctx_reset(q8_ctx *c) {
 
 int q8_ctx_len(const q8_ctx *c) { return c ? c->len : 0; }
 float *q8_ctx_logits(q8_ctx *c) { return c ? c->logits : NULL; }
+float *q8_ctx_hidden(q8_ctx *c) { return c ? c->hh : NULL; }  // post-final-norm
+float *q8_ctx_resid(q8_ctx *c) { return c ? c->h : NULL; }    // pre-final-norm
 
 // -- small AVX2 helpers -----------------------------------------------------
 static void rms_norm_f32(const float *x, const float *w, float *out, int n, float eps) {
@@ -797,7 +811,7 @@ int q8_forward(q8_ctx *c, int token, int pos) {
     // 8. final norm + logits
     rms_norm_f32(c->h, c->out_norm, c->hh, n_embd, c->eps);
     {
-        const void *ws[1] = {c->tok_emb};
+        const void *ws[1] = {c->out_w};
         int ns[1] = {c->n_vocab};
         float *outs[1] = {c->logits};
         dispatch(ws, ns, 1, c->hh, n_embd, outs, 1);

@@ -34,7 +34,15 @@ class Model:
         self.n_vocab = int(self.g.get("llama.vocab_size", 0))
         self.head_dim = self.n_embd // max(1, self.n_heads)
         self._n_group = max(1, self.n_heads // max(1, self.n_kv))
-        self.tok_emb = self.g.dequant("token_embd.weight").astype(np.float32)
+        # Some models (MiniCPM5-2B) have untied input/output embeddings.
+        self.out_name = "output.weight" if "output.weight" in self.g.tensors else "token_embd.weight"
+        _v, _e = self.g.tensors["token_embd.weight"]["shape"]
+        # Cache the fp32 embedding table only when it is small; large vocab models
+        # dequantize rows on demand to avoid a multi-GB allocation.
+        self.tok_emb = (
+            self.g.dequant("token_embd.weight").astype(np.float32)
+            if _v * _e <= 64_000_000 else None
+        )
         self.output_norm = self.g.dequant("output_norm.weight").astype(np.float32)
         self.engine = Engine(self.g)
         self.layers = []
@@ -125,7 +133,10 @@ class Model:
             if pos0 is None:
                 pos0 = self.cache_len
         T = len(ids)
-        x = self.tok_emb[ids].astype(np.float32)  # (T, n_embd)
+        if self.tok_emb is not None:
+            x = self.tok_emb[ids].astype(np.float32)  # (T, n_embd)
+        else:
+            x = np.stack([self.g.dequant_row("token_embd.weight", int(t)) for t in ids])
         for i in range(self.block_count):
             L = self.layers[i]
             h = rms_norm(x, L["attn_norm.weight"], self.eps)
@@ -168,7 +179,7 @@ class Model:
         if use_cache:
             self.cache_len = pos0 + T
         h = rms_norm(x[-1], self.output_norm, self.eps)
-        return self.engine.gemv(h, "token_embd.weight")
+        return self.engine.gemv(h, self.out_name)
 
     def _attn(self, q, k, v, layer: int, pos0: int = 0, use_cache: bool = False):
         T = q.shape[0]

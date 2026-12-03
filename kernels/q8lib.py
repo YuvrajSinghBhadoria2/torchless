@@ -89,7 +89,7 @@ lib.q8_ctx_set_layer.argtypes = (
     + [_F32P] * 2
 )
 lib.q8_ctx_set_layer.restype = None
-lib.q8_ctx_set_embed.argtypes = [_CP, _CP, _F32P]
+lib.q8_ctx_set_embed.argtypes = [_CP, _CP, _CP, _F32P]
 lib.q8_ctx_set_embed.restype = None
 lib.q8_ctx_reset.argtypes = [_CP]
 lib.q8_ctx_reset.restype = None
@@ -115,9 +115,11 @@ class Fwd:
             raise RuntimeError("q8_ctx_create failed")
         self._keep = []  # keep numpy buffers alive
         tok = g.raw("token_embd.weight")
+        outw = g.raw("output.weight") if "output.weight" in g.tensors else tok
         outn = g.dequant("output_norm.weight").astype(np.float32)
-        self._keep += [tok, outn]
+        self._keep += [tok, outw, outn]
         lib.q8_ctx_set_embed(self.ctx, ctypes.c_void_p(tok.ctypes.data),
+                             ctypes.c_void_p(outw.ctypes.data),
                              outn.ctypes.data_as(_F32P))
         for i in range(model.block_count):
             pre = f"blk.{i}."
