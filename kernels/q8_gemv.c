@@ -30,6 +30,13 @@ typedef struct __attribute__((packed)) {
     int8_t qs[32];
 } block_q8_0;
 
+// Q4_0: fp16 scale + 16 packed bytes. Byte i holds value i in its low nibble
+// and value i+16 in its high nibble; each stored value means (nibble - 8).
+typedef struct __attribute__((packed)) {
+    uint16_t d;
+    uint8_t qs[16];
+} block_q4_0;
+
 #ifndef R
 #define R 8
 #endif
@@ -206,6 +213,25 @@ static inline __m256 mul_sum_i8_pairs_float(const __m256i x, const __m256i y) {
     return _mm256_cvtepi32_ps(p32);
 }
 
+// Q4_0 block dot: unsigned nibbles (0..15) x signed int8. maddubs gives
+// sum(nibble*x); the stored value is (nibble-8), so subtract 8*sum(x).
+// xlo/xhi are the two 16-byte halves of the int8 activation block; xsum8 is
+// precomputed as 8*sum(x). Result is in the low 4 float lanes.
+static inline __m256 u4_i8_dot_ps(const uint8_t *qs, const __m128i xlo,
+                                  const __m128i xhi, int xsum8) {
+    const __m128i q4 = _mm_loadu_si128((const __m128i *)qs);
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    const __m128i lo = _mm_and_si128(q4, m4);
+    const __m128i hi = _mm_and_si128(_mm_srli_epi16(q4, 4), m4);
+    const __m128i p16 = _mm_add_epi16(_mm_maddubs_epi16(lo, xlo),
+                                      _mm_maddubs_epi16(hi, xhi));
+    __m128i p32 = _mm_madd_epi16(p16, _mm_set1_epi16(1));
+    // The -8*sum(x) correction is for the whole block, so apply it to lane 0
+    // only (not to every lane).
+    p32 = _mm_sub_epi32(p32, _mm_setr_epi32(xsum8, 0, 0, 0));
+    return _mm256_cvtepi32_ps(_mm256_inserti128_si256(_mm256_setzero_si256(), p32, 0));
+}
+
 static inline void gemv_rows_fast(const block_q8_0 *w, const int8_t *qx,
                                   const float *xscale, int row0, int rows,
                                   int nblk, float *out) {
@@ -289,6 +315,71 @@ static inline void gemv_rows_fast(const block_q8_0 *w, const int8_t *qx,
     }
 }
 
+// Q4_0 single-token row kernel (8-row blocked like the Q8 path).
+static inline void gemv_rows_q4(const block_q4_0 *w, const int8_t *qx,
+                                const float *xscale, const int *xsum,
+                                int row0, int rows, int nblk, float *out) {
+    int n = 0;
+    for (; n + R <= rows; n += R) {
+        const block_q4_0 *r0 = w + (size_t)(row0 + n + 0) * nblk;
+        const block_q4_0 *r1 = w + (size_t)(row0 + n + 1) * nblk;
+        const block_q4_0 *r2 = w + (size_t)(row0 + n + 2) * nblk;
+        const block_q4_0 *r3 = w + (size_t)(row0 + n + 3) * nblk;
+        const block_q4_0 *r4 = w + (size_t)(row0 + n + 4) * nblk;
+        const block_q4_0 *r5 = w + (size_t)(row0 + n + 5) * nblk;
+        const block_q4_0 *r6 = w + (size_t)(row0 + n + 6) * nblk;
+        const block_q4_0 *r7 = w + (size_t)(row0 + n + 7) * nblk;
+        __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+        __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
+        __m256 acc4 = _mm256_setzero_ps(), acc5 = _mm256_setzero_ps();
+        __m256 acc6 = _mm256_setzero_ps(), acc7 = _mm256_setzero_ps();
+
+        for (int b = 0; b < nblk; b++) {
+            const __m128i xlo = _mm_loadu_si128((const __m128i *)(qx + b * 32));
+            const __m128i xhi = _mm_loadu_si128((const __m128i *)(qx + b * 32 + 16));
+            const int xs8 = 8 * xsum[b];
+            const __m256 xs = _mm256_set1_ps(xscale[b]);
+
+#define Q4_ROW(acc, rp)                                                          \
+    do {                                                                         \
+        const __m256 pf = u4_i8_dot_ps((rp)[b].qs, xlo, xhi, xs8);               \
+        const __m256 s = _mm256_mul_ps(_mm256_set1_ps(f16_to_f32((rp)[b].d)), xs); \
+        (acc) = _mm256_fmadd_ps(pf, s, (acc));                                   \
+    } while (0)
+
+            Q4_ROW(acc0, r0);
+            Q4_ROW(acc1, r1);
+            Q4_ROW(acc2, r2);
+            Q4_ROW(acc3, r3);
+            Q4_ROW(acc4, r4);
+            Q4_ROW(acc5, r5);
+            Q4_ROW(acc6, r6);
+            Q4_ROW(acc7, r7);
+#undef Q4_ROW
+        }
+        out[row0 + n + 0] = hsum256_ps(acc0);
+        out[row0 + n + 1] = hsum256_ps(acc1);
+        out[row0 + n + 2] = hsum256_ps(acc2);
+        out[row0 + n + 3] = hsum256_ps(acc3);
+        out[row0 + n + 4] = hsum256_ps(acc4);
+        out[row0 + n + 5] = hsum256_ps(acc5);
+        out[row0 + n + 6] = hsum256_ps(acc6);
+        out[row0 + n + 7] = hsum256_ps(acc7);
+    }
+    for (; n < rows; n++) {
+        const block_q4_0 *rp = w + (size_t)(row0 + n) * nblk;
+        __m256 acc = _mm256_setzero_ps();
+        for (int b = 0; b < nblk; b++) {
+            const __m128i xlo = _mm_loadu_si128((const __m128i *)(qx + b * 32));
+            const __m128i xhi = _mm_loadu_si128((const __m128i *)(qx + b * 32 + 16));
+            const __m256 pf = u4_i8_dot_ps(rp[b].qs, xlo, xhi, 8 * xsum[b]);
+            const __m256 s = _mm256_mul_ps(_mm256_set1_ps(f16_to_f32(rp[b].d)),
+                                           _mm256_set1_ps(xscale[b]));
+            acc = _mm256_fmadd_ps(pf, s, acc);
+        }
+        out[row0 + n] = hsum256_ps(acc);
+    }
+}
 // ---------------------------------------------------------------------------
 // Batched GEMV ("GEMM" with a tiny batch): read each weight block ONCE and dot
 // it against all B input rows. This is the speculative-decoding engine: B
@@ -344,6 +435,59 @@ static inline void gemm_rows_fast_dispatch(int B, const block_q8_0 *w,
     }
 }
 
+// Batched Q4_0: each weight block is loaded once and dotted against all B rows.
+#define GEN_GEMM_Q4(NK)                                                         \
+static inline void gemm_q4_##NK(const block_q4_0 *w, const int8_t *qxb,          \
+                                const float *xsb, const int *xsbs, int row0,     \
+                                int rows, int nblk, float *out, int ostride) {   \
+    for (int n = 0; n < rows; n++) {                                             \
+        const block_q4_0 *rp = w + (size_t)(row0 + n) * nblk;                    \
+        __m256 acc[NK];                                                          \
+        for (int k = 0; k < NK; k++) acc[k] = _mm256_setzero_ps();               \
+        for (int b = 0; b < nblk; b++) {                                         \
+            const float wd = f16_to_f32(rp[b].d);                                \
+            for (int k = 0; k < NK; k++) {                                       \
+                const int8_t *xk = qxb + ((size_t)k * nblk + b) * 32;            \
+                const __m128i xlo = _mm_loadu_si128((const __m128i *)xk);        \
+                const __m128i xhi = _mm_loadu_si128((const __m128i *)(xk + 16)); \
+                const __m256 pf = u4_i8_dot_ps(rp[b].qs, xlo, xhi,               \
+                                               8 * xsbs[k * nblk + b]);           \
+                acc[k] = _mm256_fmadd_ps(                                        \
+                    pf, _mm256_set1_ps(wd * xsb[k * nblk + b]), acc[k]);          \
+            }                                                                    \
+        }                                                                        \
+        for (int k = 0; k < NK; k++)                                             \
+            out[(size_t)k * ostride + row0 + n] = hsum256_ps(acc[k]);            \
+    }                                                                            \
+}
+GEN_GEMM_Q4(2)
+GEN_GEMM_Q4(3)
+GEN_GEMM_Q4(4)
+GEN_GEMM_Q4(5)
+GEN_GEMM_Q4(6)
+GEN_GEMM_Q4(7)
+GEN_GEMM_Q4(8)
+
+static inline void gemm_q4_dispatch(int B, const block_q4_0 *w,
+                                    const int8_t *qxb, const float *xsb,
+                                    const int *xsbs, int row0, int rows,
+                                    int nblk, float *out, int ostride) {
+    switch (B) {
+        case 2: gemm_q4_2(w, qxb, xsb, xsbs, row0, rows, nblk, out, ostride); break;
+        case 3: gemm_q4_3(w, qxb, xsb, xsbs, row0, rows, nblk, out, ostride); break;
+        case 4: gemm_q4_4(w, qxb, xsb, xsbs, row0, rows, nblk, out, ostride); break;
+        case 5: gemm_q4_5(w, qxb, xsb, xsbs, row0, rows, nblk, out, ostride); break;
+        case 6: gemm_q4_6(w, qxb, xsb, xsbs, row0, rows, nblk, out, ostride); break;
+        case 7: gemm_q4_7(w, qxb, xsb, xsbs, row0, rows, nblk, out, ostride); break;
+        case 8: gemm_q4_8(w, qxb, xsb, xsbs, row0, rows, nblk, out, ostride); break;
+        default:
+            for (int k = 0; k < B; k++)
+                gemv_rows_q4(w, qxb + (size_t)k * nblk * 32, xsb + (size_t)k * nblk,
+                             xsbs + (size_t)k * nblk, row0, rows, nblk,
+                             out + (size_t)k * ostride);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Thread pool
 // ---------------------------------------------------------------------------
@@ -362,6 +506,8 @@ typedef struct {
     int B;                 // >1: batched path
     const int8_t *qxb;
     const float *xsb;
+    const int *xsbs;       // per-(row, block) sums of x (Q4 only)
+    int wtype;             // 0 = Q8_0, 1 = Q4_0
 } job_t;
 
 static job_t g_job;
@@ -385,6 +531,7 @@ static size_t g_scratch_k = 0;
 // Scratch for the batched path: B quantized input rows.
 static int8_t *g_qxb = NULL;
 static float *g_xsb = NULL;
+static int *g_xsbs = NULL;
 static size_t g_scratch_bk = 0;   // Kdim capacity
 static size_t g_scratch_bb = 0;   // B capacity
 
@@ -396,7 +543,16 @@ static void run_range(int lo, int hi) {
         int e = p + j->rows[t];
         int b = hi < e ? hi : e;
         if (a >= b) continue;
-        if (j->B > 1) {
+        if (j->wtype == 1) {
+            const block_q4_0 *wq4 = (const block_q4_0 *)j->w[t];
+            if (j->B > 1) {
+                gemm_q4_dispatch(j->B, wq4, j->qxb, j->xsb, j->xsbs,
+                                 a - p, b - a, j->nblk, j->out[t], j->rows[t]);
+            } else {
+                gemv_rows_q4(wq4, j->qx, j->xscale, j->xsum,
+                             a - p, b - a, j->nblk, j->out[t]);
+            }
+        } else if (j->B > 1) {
             if (j->fast) {
                 gemm_rows_fast_dispatch(j->B, j->w[t], j->qxb, j->xsb,
                                         a - p, b - a, j->nblk, j->out[t], j->rows[t]);
@@ -527,12 +683,14 @@ static void ensure_scratch_batch(int Kdim, int B) {
     size_t need = (size_t)B * (size_t)Kdim;
     size_t nblk = (size_t)B * ((size_t)Kdim / 32 + 1);
     if (need > g_scratch_bk || (size_t)B > g_scratch_bb) {
-        free(g_qxb); free(g_xsb);
+        free(g_qxb); free(g_xsb); free(g_xsbs);
         void *p = NULL;
         if (posix_memalign(&p, 64, need + 64) != 0) abort();
         g_qxb = (int8_t *)p;
         if (posix_memalign(&p, 64, nblk * sizeof(float)) != 0) abort();
         g_xsb = (float *)p;
+        if (posix_memalign(&p, 64, nblk * sizeof(int)) != 0) abort();
+        g_xsbs = (int *)p;
         g_scratch_bk = need;
         g_scratch_bb = (size_t)B;
     }
@@ -542,10 +700,11 @@ static void ensure_scratch_batch(int Kdim, int B) {
 // Dispatcher
 // ---------------------------------------------------------------------------
 static void dispatch(const void *const *ws, const int *ns, int nt,
-                     const float *x, int K, float *const *outs, int fast) {
+                     const float *x, int K, float *const *outs, int fast,
+                     int wtype) {
     if (g_nthreads == 0) q8_set_threads(0);
     ensure_scratch(K);
-    quantize_x(x, g_qx, g_xscale, NULL, K, 127);
+    quantize_x(x, g_qx, g_xscale, wtype ? g_xsum : NULL, K, 127);
 
     job_t *j = &g_job;
     j->nt = nt;
@@ -555,6 +714,8 @@ static void dispatch(const void *const *ws, const int *ns, int nt,
     j->xsum = g_xsum;
     j->fast = fast;
     j->B = 1;
+    j->wtype = wtype;
+    j->xsbs = NULL;
     int total = 0;
     for (int t = 0; t < nt; t++) {
         j->w[t] = (const block_q8_0 *)ws[t];
@@ -597,13 +758,14 @@ static void dispatch(const void *const *ws, const int *ns, int nt,
 // outs[t] is a B x ns[t] buffer (row-major per input token).
 static void dispatch_batch(const void *const *ws, const int *ns, int nt,
                            const float *xb, int Kdim, int B,
-                           float *const *outs, int fast) {
+                           float *const *outs, int fast, int wtype) {
     if (g_nthreads == 0) q8_set_threads(0);
     ensure_scratch_batch(Kdim, B);
     const int nblk = Kdim / 32;
     for (int b = 0; b < B; b++)
         quantize_x(xb + (size_t)b * Kdim, g_qxb + (size_t)b * Kdim,
-                   g_xsb + (size_t)b * nblk, NULL, Kdim, 127);
+                   g_xsb + (size_t)b * nblk,
+                   wtype ? g_xsbs + (size_t)b * nblk : NULL, Kdim, 127);
 
     job_t *j = &g_job;
     j->nt = nt;
@@ -613,8 +775,10 @@ static void dispatch_batch(const void *const *ws, const int *ns, int nt,
     j->xsum = NULL;
     j->fast = fast;
     j->B = B;
+    j->wtype = wtype;
     j->qxb = g_qxb;
     j->xsb = g_xsb;
+    j->xsbs = g_xsbs;
     int total = 0;
     for (int t = 0; t < nt; t++) {
         j->w[t] = (const block_q8_0 *)ws[t];
@@ -656,18 +820,30 @@ static void dispatch_batch(const void *const *ws, const int *ns, int nt,
 void q8_gemv_exact(const void *w, const float *x, int N, int K, float *out) {
     const void *ws[1] = {w};
     float *outs[1] = {out};
-    dispatch(ws, &N, 1, x, K, outs, 0);
+    dispatch(ws, &N, 1, x, K, outs, 0, 0);
 }
 
 void q8_gemv_fast(const void *w, const float *x, int N, int K, float *out) {
     const void *ws[1] = {w};
     float *outs[1] = {out};
-    dispatch(ws, &N, 1, x, K, outs, 1);
+    dispatch(ws, &N, 1, x, K, outs, 1, 0);
 }
 
 void q8_gemv_batch(const void *const *ws, const int *ns, int nt,
                    const float *x, int K, float *const *outs, int fast) {
-    dispatch(ws, ns, nt, x, K, outs, fast);
+    dispatch(ws, ns, nt, x, K, outs, fast, 0);
+}
+
+// Q4_0 variants (same interface; weights are block_q4_0 instead of block_q8_0).
+void q8_gemv_fast_q4(const void *w, const float *x, int N, int K, float *out) {
+    const void *ws[1] = {w};
+    float *outs[1] = {out};
+    dispatch(ws, &N, 1, x, K, outs, 1, 1);
+}
+
+void q8_gemv_batch_q4(const void *const *ws, const int *ns, int nt,
+                      const float *x, int K, float *const *outs, int fast) {
+    dispatch(ws, ns, nt, x, K, outs, fast, 1);
 }
 
 // ===========================================================================
@@ -686,6 +862,7 @@ typedef struct {
 typedef struct {
     int n_embd, n_heads, n_kv, head_dim, n_rot, n_vocab, n_layers, n_ff;
     int group, kv_dim, cap, len;
+    int wtype;                  // 0 = Q8_0 weights, 1 = Q4_0 weights
     float eps, freq_base;
     const void *tok_emb;
     const void *out_w;          // LM head (== tok_emb when tied)
@@ -795,6 +972,11 @@ void q8_ctx_set_embed(q8_ctx *c, const void *tok_emb, const void *out_w,
     c->tok_emb = tok_emb;
     c->out_w = out_w ? out_w : tok_emb;
     c->out_norm = out_norm;
+}
+
+// 0 = Q8_0 weights, 1 = Q4_0 weights (must match every matrix in the model).
+void q8_ctx_set_wtype(q8_ctx *c, int wtype) {
+    if (c) c->wtype = wtype ? 1 : 0;
 }
 
 void q8_ctx_reset(q8_ctx *c) {
@@ -916,6 +1098,21 @@ static inline void add_bias(float *v, const float *b, int n) {
     for (int i = 0; i < n; i++) v[i] += b[i];
 }
 
+// Dequantize one Q4_0 embedding row: value j = (low nibble - 8) * d,
+// value 16+j = (high nibble - 8) * d.
+static void dequant_row_q4(const block_q4_0 *row, float *out, int n_embd) {
+    const int nblk = n_embd / 32;
+    for (int b = 0; b < nblk; b++) {
+        const float d = f16_to_f32(row[b].d);
+        const uint8_t *qs = row[b].qs;
+        float *o = out + b * 32;
+        for (int j = 0; j < 16; j++) {
+            o[j] = d * (float)((int)(qs[j] & 0x0F) - 8);
+            o[16 + j] = d * (float)((int)(qs[j] >> 4) - 8);
+        }
+    }
+}
+
 int q8_forward(q8_ctx *c, int token, int pos) {
     if (!c || pos < 0 || pos >= c->cap) return -1;
     if (token < 0 || token >= c->n_vocab) return -1;
@@ -924,8 +1121,12 @@ int q8_forward(q8_ctx *c, int token, int pos) {
     const int n_embd = c->n_embd;
     const int kv_dim = c->kv_dim;
 
-    // 1. Embedding row (Q8_0 -> fp32), exact dequant.
-    {
+    // 1. Embedding row -> fp32, exact dequant.
+    if (c->wtype == 1) {
+        const block_q4_0 *row = (const block_q4_0 *)c->tok_emb
+                                + (size_t)token * (n_embd / 32);
+        dequant_row_q4(row, c->h, n_embd);
+    } else {
         const block_q8_0 *row = (const block_q8_0 *)c->tok_emb + (size_t)token * (n_embd / 32);
         for (int b = 0; b < n_embd / 32; b++) {
             float d = f16_to_f32(row[b].d);
@@ -944,7 +1145,7 @@ int q8_forward(q8_ctx *c, int token, int pos) {
             const void *ws[3] = {L->wq, L->wk, L->wv};
             int ns[3] = {L->nq, L->nk, L->nv};
             float *outs[3] = {c->q, c->k, c->v};
-            dispatch(ws, ns, 3, c->hh, n_embd, outs, 1);
+            dispatch(ws, ns, 3, c->hh, n_embd, outs, 1, c->wtype);
         }
         add_bias(c->q, L->bq, L->nq);
         add_bias(c->k, L->bk, L->nk);
@@ -964,7 +1165,7 @@ int q8_forward(q8_ctx *c, int token, int pos) {
             const void *ws[1] = {L->wo};
             int ns[1] = {L->nq};
             float *outs[1] = {c->proj};
-            dispatch(ws, ns, 1, c->attn, n_embd, outs, 1);
+            dispatch(ws, ns, 1, c->attn, n_embd, outs, 1, c->wtype);
         }
         add_bias(c->proj, L->bo, n_embd);
         for (int i = 0; i < n_embd; i++) c->h[i] += c->proj[i];
@@ -975,7 +1176,7 @@ int q8_forward(q8_ctx *c, int token, int pos) {
             const void *ws[2] = {L->wg, L->wu};
             int ns[2] = {L->nff, L->nff};
             float *outs[2] = {c->gate, c->up};
-            dispatch(ws, ns, 2, c->hh, n_embd, outs, 1);
+            dispatch(ws, ns, 2, c->hh, n_embd, outs, 1, c->wtype);
         }
         add_bias(c->gate, L->bg, L->nff);
         add_bias(c->up, L->bu, L->nff);
@@ -989,7 +1190,7 @@ int q8_forward(q8_ctx *c, int token, int pos) {
             const void *ws[1] = {L->wd};
             int ns[1] = {n_embd};
             float *outs[1] = {c->proj};
-            dispatch(ws, ns, 1, c->act, L->nff, outs, 1);
+            dispatch(ws, ns, 1, c->act, L->nff, outs, 1, c->wtype);
         }
         add_bias(c->proj, L->bd, n_embd);
         for (int i = 0; i < n_embd; i++) c->h[i] += c->proj[i];
@@ -1001,7 +1202,7 @@ int q8_forward(q8_ctx *c, int token, int pos) {
         const void *ws[1] = {c->out_w};
         int ns[1] = {c->n_vocab};
         float *outs[1] = {c->logits};
-        dispatch(ws, ns, 1, c->hh, n_embd, outs, 1);
+        dispatch(ws, ns, 1, c->hh, n_embd, outs, 1, c->wtype);
     }
 
     c->len = pos + 1;
@@ -1030,12 +1231,18 @@ int q8_forward_batch(q8_ctx *c, const int *tokens, int pos, int B) {
 
     // 1. Embedding rows.
     for (int i = 0; i < B; i++) {
-        const block_q8_0 *row =
-            (const block_q8_0 *)c->tok_emb + (size_t)tokens[i] * (n_embd / 32);
         float *h = c->hb + (size_t)i * n_embd;
-        for (int b = 0; b < n_embd / 32; b++) {
-            float d = f16_to_f32(row[b].d);
-            for (int j = 0; j < 32; j++) h[b * 32 + j] = d * (float)row[b].qs[j];
+        if (c->wtype == 1) {
+            const block_q4_0 *row = (const block_q4_0 *)c->tok_emb
+                                    + (size_t)tokens[i] * (n_embd / 32);
+            dequant_row_q4(row, h, n_embd);
+        } else {
+            const block_q8_0 *row =
+                (const block_q8_0 *)c->tok_emb + (size_t)tokens[i] * (n_embd / 32);
+            for (int b = 0; b < n_embd / 32; b++) {
+                float d = f16_to_f32(row[b].d);
+                for (int j = 0; j < 32; j++) h[b * 32 + j] = d * (float)row[b].qs[j];
+            }
         }
     }
 
@@ -1052,7 +1259,7 @@ int q8_forward_batch(q8_ctx *c, const int *tokens, int pos, int B) {
             const void *ws[3] = {L->wq, L->wk, L->wv};
             int ns[3] = {L->nq, L->nk, L->nv};
             float *outs[3] = {c->qb, c->kb, c->vb};
-            dispatch_batch(ws, ns, 3, c->hhb, n_embd, B, outs, 1);
+            dispatch_batch(ws, ns, 3, c->hhb, n_embd, B, outs, 1, c->wtype);
         }
 
         // 3. bias + RoPE + KV append, per row.
@@ -1079,7 +1286,7 @@ int q8_forward_batch(q8_ctx *c, const int *tokens, int pos, int B) {
             const void *ws[1] = {L->wo};
             int ns[1] = {L->nq};
             float *outs[1] = {c->projb};
-            dispatch_batch(ws, ns, 1, c->attnb, n_embd, B, outs, 1);
+            dispatch_batch(ws, ns, 1, c->attnb, n_embd, B, outs, 1, c->wtype);
         }
         for (int i = 0; i < B; i++) {
             float *proj = c->projb + (size_t)i * n_embd;
@@ -1096,7 +1303,7 @@ int q8_forward_batch(q8_ctx *c, const int *tokens, int pos, int B) {
             const void *ws[2] = {L->wg, L->wu};
             int ns[2] = {L->nff, L->nff};
             float *outs[2] = {c->gateb, c->upb};
-            dispatch_batch(ws, ns, 2, c->hhb, n_embd, B, outs, 1);
+            dispatch_batch(ws, ns, 2, c->hhb, n_embd, B, outs, 1, c->wtype);
         }
         for (int i = 0; i < B; i++) {
             float *g = c->gateb + (size_t)i * L->nff;
@@ -1115,7 +1322,7 @@ int q8_forward_batch(q8_ctx *c, const int *tokens, int pos, int B) {
             const void *ws[1] = {L->wd};
             int ns[1] = {n_embd};
             float *outs[1] = {c->projb};
-            dispatch_batch(ws, ns, 1, c->actb, L->nff, B, outs, 1);
+            dispatch_batch(ws, ns, 1, c->actb, L->nff, B, outs, 1, c->wtype);
         }
         for (int i = 0; i < B; i++) {
             float *proj = c->projb + (size_t)i * n_embd;
@@ -1133,7 +1340,7 @@ int q8_forward_batch(q8_ctx *c, const int *tokens, int pos, int B) {
         const void *ws[1] = {c->out_w};
         int ns[1] = {c->n_vocab};
         float *outs[1] = {c->logitsb};
-        dispatch_batch(ws, ns, 1, c->hhb, n_embd, B, outs, 1);
+        dispatch_batch(ws, ns, 1, c->hhb, n_embd, B, outs, 1, c->wtype);
     }
 
     c->len = pos + B;

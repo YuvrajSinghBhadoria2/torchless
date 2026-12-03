@@ -1,20 +1,22 @@
 # torchless — a llama.cpp alternative you can read in one sitting
 
-A from-scratch Q8_0 CPU decode engine in ~900 lines of C + AVX2 intrinsics.
-No torch, no ggml, no BLAS. It runs the **entire single-token forward pass** in
-C — embedding dequant, RMSNorm, QKV, RoPE, grouped-query attention, SwiGLU,
-residual adds and the LM head — against the raw GGUF `(fp16 scale, int8[32])`
-blocks.
+A from-scratch **Q8_0 / Q4_0** CPU decode engine in ~1,000 lines of C + AVX2
+intrinsics. No torch, no ggml, no BLAS. It runs the **entire single-token
+forward pass** in C — embedding dequant, RMSNorm, QKV, RoPE, grouped-query
+attention, SwiGLU, residual adds and the LM head — against the raw GGUF
+`(fp16 scale, quantized)` blocks.
 
 **The point:** a from-scratch engine can match a decade-old, heavily optimized
-project token-for-token, and it runs at the memory roofline.
+project token-for-token, and it runs at the memory roofline — then halve the
+bytes with Q4_0 for a real 1.6×.
 
 | | |
 |---|---|
 | Greedy parity | **64/64** (SmolLM2-135M), **62/64** (MiniCPM5-2B) |
 | Decode speed | **~1.10–1.16×** llama.cpp CPU (135M, 4 threads); parity on 2B |
-| Speculative decode | **~1.25×** over plain (1.7B + 135M draft), **token-identical** |
-| Weight streaming | **~17.2 GB/s** vs llama.cpp's **~15.2 GB/s** |
+| Q4_0 decode | **1.60×** over Q8_0 (1.7B: 16.5 vs 10.3 tok/s), **32/32** parity vs llama.cpp |
+| Speculative decode | **~1.25×** over plain Q8 (1.7B + 135M draft), **token-identical** |
+| Weight streaming | **~18.8 GB/s** (Q8) / **~15.9 GB/s** (Q4) vs llama.cpp's **~15.2 GB/s** |
 | Dependencies | none — C + AVX2 + pthreads |
 
 Validated on two models:
@@ -39,12 +41,17 @@ curl -L -o models/minicpm5-2b-q8_0.gguf \
 # SmolLM2-1.7B Q8_0 (1.82 GB) — speculative-decoding target
 curl -L -o models/smollm2-1.7b-q8_0.gguf \
   https://huggingface.co/bartowski/SmolLM2-1.7B-Instruct-GGUF/resolve/main/SmolLM2-1.7B-Instruct-Q8_0.gguf
+# SmolLM2-1.7B-Instruct Q4_0 (965 MB) — uniform Q4_0 (tied Q4 embedding)
+curl -L -o models/smollm2-1.7b-q4_0.gguf \
+  https://huggingface.co/mukel/SmolLM2-1.7B-Instruct-GGUF/resolve/main/SmolLM2-1.7B-Instruct-Q4_0.gguf
 ```
 
 | file | bytes | sha256 |
 |---|---:|---|
 | `smollm2-135m-q8_0.gguf` | 144,811,360 | `5a139571…6bba83` |
 | `minicpm5-2b-q8_0.gguf` | 2,679,710,688 | `c5415f89…baba078` |
+| `smollm2-1.7b-q8_0.gguf` | 1,820,414,944 | `0c6e8955…3cfa2a` |
+| `smollm2-1.7b-q4_0.gguf` | 964,776,640 | `f96aa888…b016326` |
 
 Full hashes: `5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83`
 and `c5415f8989bf88a8288f1b55a3cc371af53c07b0faa220a63bd7a990cfaba078`.
@@ -107,6 +114,43 @@ each engine's tok/s into effective GB/s:
 python3 bench_roofline.py --threads 4
 python3 bench_roofline.py --model models/minicpm5-2b-q8_0.gguf --threads 4
 ```
+
+## Quantization: Q4_0 halves the bytes, and decode is bandwidth-bound
+
+The roofline says the only way to go faster is to **read fewer bytes per
+weight**. Q4_0 stores 32 values in **18 bytes** (fp16 scale + 16 packed
+nibbles) instead of Q8_0's **34 bytes** — half the weight traffic. The kernel
+unpacks low/high nibbles, runs `vpmaddubsw` against the int8 activation, and
+subtracts `8·Σx` because each stored nibble means `(nibble − 8)`.
+
+**Correctness.** `gguf.py` dequantizes Q4_0 exactly, the batched forward is
+bit-exact vs B single-token forwards (`0.00000` logit diff), and per-step greedy
+output matches llama.cpp on the same Q4_0 file **32/32** (`check_greedy.py
+--c native`, no near-ties).
+
+**Measured (i7-9750H, 6 threads, 64 tokens, same engine and prompt):**
+
+| weights | file | tok/s | effective | vs Q8_0 |
+|---|---:|---:|---:|---:|
+| Q8_0 | 1.82 GB | 10.31 | 18.8 GB/s | 1.00× |
+| Q4_0 | 0.96 GB | **16.53** | 15.9 GB/s | **1.60×** |
+
+llama.cpp on the same two files: **9.5 tok/s** (Q8_0) and **15.6–17.5 tok/s**
+(Q4_0). The ~1.8× jump is the format, not our kernel — but our from-scratch
+engine lands in the same place. Our Q4 effective bandwidth (15.9 GB/s) is below
+the Q8 path's 18.8 GB/s because nibble unpacking adds arithmetic per byte; that
+gap is the remaining headroom, not a different conclusion.
+
+```bash
+python3 bench_quant.py --threads 6 --n 64 --rounds 3
+python3 check_greedy.py --model models/smollm2-1.7b-q4_0.gguf --c native --n 32 --threads 6
+```
+
+**Q4 + speculative decoding does not compose well here.** With a Q4 target the
+batched verifier becomes compute-bound even sooner, so spec adds only **~1.05×**
+on top of Q4 (vs ~1.25× on Q8). The honest best single-stream number is **Q4_0
+plain: ~1.6× over Q8_0**; speculation is the better lever only while the
+verifier is still bandwidth-bound. Both results follow from the same roofline.
 
 ## Speculative decoding: read the weights once, verify many tokens
 
@@ -311,10 +355,10 @@ clang -O2 -o /tmp/ref tools/ref.c -I ../llama.cpp/include -I ../llama.cpp/ggml/i
 
 | file | role |
 |---|---|
-| `kernels/q8_gemv.c` | AVX2 Q8_0 GEMV + batched GEMM + full C forward + thread pool |
+| `kernels/q8_gemv.c` | AVX2 **Q8_0 + Q4_0** GEMV + batched GEMM + full C forward + thread pool |
 | `kernels/microbench.c` | isolated single-thread GEMV vs ggml `vec_dot` |
-| `kernels/q8lib.py` | ctypes binding (`gemv`, `gemv_batch`, `Fwd`, `forward_batch`, `set_threads`) |
-| `model.py` | NumPy forward (oracle) + cached decode path |
+| `kernels/q8lib.py` | ctypes binding (`gemv`, `gemv_batch`, `Fwd`, `forward_batch`, `set_wtype`, `set_threads`) |
+| `model.py` | NumPy forward (oracle) + cached decode path + `lazy=True` metadata-only mode |
 | `engine.py` | Q8_0 GEMV/GEMM, C or NumPy backend |
 | `spec_decode.py` | greedy speculative decoder (draft propose → batched verify → exact accept) |
 | `check_batch.py` | batched-forward vs single-token parity (bit-exact) |
@@ -322,7 +366,9 @@ clang -O2 -o /tmp/ref tools/ref.c -I ../llama.cpp/include -I ../llama.cpp/ggml/i
 | `prompt_sweep.py` | acceptance rate across prompts and gamma |
 | `check_greedy.py` | per-step greedy parity vs libllama |
 | `bench_vs_llamacpp.py` | interleaved decode benchmark vs llama.cpp |
-| `gguf.py` | GGUF v2/v3 parser (F32/F16/BF16/Q8_0, mmap, row dequant) |
+| `bench_quant.py` | same-engine Q8_0 vs Q4_0 decode benchmark (the quant headline) |
+| `probe_gguf_remote.py` | inspect a remote GGUF's tensor types over HTTP Range (no download) |
+| `gguf.py` | GGUF v2/v3 parser (F32/F16/BF16/**Q8_0/Q4_0**, mmap, row dequant) |
 | `tools/ref.c` | libllama reference harness |
 | `tools/roofline.c` | DRAM read-bandwidth measurement |
 | `tools/gemm_micro.c` | batched-GEMM physics microbench (K sequential vs 1 batched pass) |
@@ -333,6 +379,9 @@ clang -O2 -o /tmp/ref tools/ref.c -I ../llama.cpp/include -I ../llama.cpp/ggml/i
 
 - **Decode** is the claim. Prompt prefill now has a batched C path
   (`q8_forward_batch`) but the benchmark numbers above are decode-only.
+- **The native C engine needs a uniform quant type**: every weight matrix must
+  be Q8_0 *or* Q4_0 (the target GGUFs are; mixed-type files are rejected in
+  `Fwd`). Norms stay F32. The NumPy oracle path handles any supported type.
 - Speculative decoding is exact for **greedy** sampling and token-identical to
   the target's greedy decode. It is not wired into the interactive sampler.
 - The C fast path uses int8-quantized activations (`x`), so logits differ from

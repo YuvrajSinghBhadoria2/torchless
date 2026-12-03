@@ -29,7 +29,7 @@ def main():
     ap.add_argument("--threads", type=int, default=0)
     args = ap.parse_args()
 
-    m = Model(args.model)
+    m = Model(args.model, lazy=(args.c == "native"))
     if args.c == "off":
         m.engine._use_c = False
     else:

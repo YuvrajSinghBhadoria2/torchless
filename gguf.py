@@ -61,6 +61,18 @@ _SCALAR = {
 _Q8_0_BLOCK = np.dtype([("d", "<f2"), ("qs", "i1", (32,))])
 assert _Q8_0_BLOCK.itemsize == 34
 
+# Q4_0: one fp16 scale per 32 values, 16 packed bytes. Byte i holds value i
+# (low nibble) and value i+16 (high nibble); each value is (nibble - 8) * d.
+_Q4_0_BLOCK = np.dtype([("d", "<f2"), ("qs", "u1", (16,))])
+assert _Q4_0_BLOCK.itemsize == 18
+
+
+def _q4_0_values(qs: np.ndarray) -> np.ndarray:
+    """(..., 16) packed nibbles -> (..., 32) signed int8 in [-8, 7]."""
+    lo = (qs & 0x0F).astype(np.int8) - 8
+    hi = ((qs >> 4) & 0x0F).astype(np.int8) - 8
+    return np.concatenate([lo, hi], axis=-1)
+
 
 class GGUFError(RuntimeError):
     pass
@@ -186,17 +198,24 @@ class GGUF:
         return d, q
 
     def dequant_row(self, name: str, row: int) -> np.ndarray:
-        """Dequantize a single row of a 2-D Q8_0 tensor (no full-table copy)."""
+        """Dequantize a single row of a 2-D Q8_0/Q4_0 tensor (no full copy)."""
         info = self.tensors[name]
-        if info["type"] != "Q8_0":
-            raise GGUFError(f"{name} is {info['type']}, not Q8_0")
+        t = info["type"]
         rows, cols = info["shape"]
         if not 0 <= row < rows:
             raise GGUFError(f"{name}: row {row} out of range ({rows})")
         nblk = cols // 32
-        start = row * nblk * 34
-        buf = self.raw(name)[start:start + nblk * 34].view(_Q8_0_BLOCK)
-        return (buf["d"].astype(np.float32)[:, None] * buf["qs"].astype(np.float32)).reshape(cols)
+        if t == "Q8_0":
+            start = row * nblk * 34
+            buf = self.raw(name)[start:start + nblk * 34].view(_Q8_0_BLOCK)
+            return (buf["d"].astype(np.float32)[:, None]
+                    * buf["qs"].astype(np.float32)).reshape(cols)
+        if t == "Q4_0":
+            start = row * nblk * 18
+            buf = self.raw(name)[start:start + nblk * 18].view(_Q4_0_BLOCK)
+            vals = _q4_0_values(buf["qs"]).astype(np.float32)
+            return (buf["d"].astype(np.float32)[:, None] * vals).reshape(cols)
+        raise GGUFError(f"{name} is {t}, not Q8_0/Q4_0")
 
     def dequant(self, name: str) -> np.ndarray:
         """Dequantize a whole tensor to float32."""
@@ -216,6 +235,13 @@ class GGUF:
             buf = self.raw(name).view(_Q8_0_BLOCK).reshape(rows, nblk)
             out = (buf["d"].astype(np.float32)[:, :, None]
                    * buf["qs"].astype(np.float32)).reshape(rows, cols)
+            return out
+        elif t == "Q4_0":
+            rows, cols = shape
+            nblk = cols // 32
+            buf = self.raw(name).view(_Q4_0_BLOCK).reshape(rows, nblk)
+            vals = _q4_0_values(buf["qs"]).astype(np.float32)
+            out = (buf["d"].astype(np.float32)[:, :, None] * vals).reshape(rows, cols)
             return out
         else:
             raise GGUFError(f"{name}: dequant for {t} not implemented")

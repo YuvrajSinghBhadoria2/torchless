@@ -57,7 +57,7 @@ def main() -> None:
     args = ap.parse_args()
 
     set_threads(args.threads)
-    m = Model(args.model)
+    m = Model(args.model, lazy=True)
     f = Fwd(m, cap=2048)
     ids = tokenize(args.model, args.prompt)
     print(f"model={args.model} threads={args.threads}")

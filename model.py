@@ -18,9 +18,10 @@ class MissingTensor(RuntimeError):
 
 
 class Model:
-    def __init__(self, path: str, ctx_len: int = 4096):
+    def __init__(self, path: str, ctx_len: int = 4096, lazy: bool = False):
         self.g = GGUF(path)
         self.path = path
+        self.lazy = lazy
         self.arch = self.g.arch()
         self.block_count = int(self.g.get("llama.block_count", 0))
         self.n_embd = int(self.g.get("llama.embedding_length", 0))
@@ -39,10 +40,12 @@ class Model:
         _v, _e = self.g.tensors["token_embd.weight"]["shape"]
         # Cache the fp32 embedding table only when it is small; large vocab models
         # dequantize rows on demand to avoid a multi-GB allocation.
-        self.tok_emb = (
-            self.g.dequant("token_embd.weight").astype(np.float32)
-            if _v * _e <= 64_000_000 else None
-        )
+        self.tok_emb = None
+        if not lazy:
+            self.tok_emb = (
+                self.g.dequant("token_embd.weight").astype(np.float32)
+                if _v * _e <= 64_000_000 else None
+            )
         self.output_norm = self.g.dequant("output_norm.weight").astype(np.float32)
         self.engine = Engine(self.g)
         self.layers = []
@@ -52,6 +55,10 @@ class Model:
         self._kv_cap = 0
         self._rope_cos: np.ndarray | None = None
         self._rope_sin: np.ndarray | None = None
+        if lazy:
+            # The native C engine reads weights straight from the mmap; it only
+            # needs metadata. Skip the multi-GB fp32 materialization entirely.
+            return
         for i in range(self.block_count):
             pre = f"blk.{i}."
             L = {}

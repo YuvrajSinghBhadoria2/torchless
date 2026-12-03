@@ -183,8 +183,8 @@ def main() -> None:
     args = ap.parse_args()
 
     set_threads(args.threads)
-    tgt = Model(args.target)
-    dft = Model(args.draft)
+    tgt = Model(args.target, lazy=True)
+    dft = Model(args.draft, lazy=True)
     ids = tokenize(args.target, args.prompt)
     gammas = [int(x) for x in args.gammas.split(",") if x.strip()]
 

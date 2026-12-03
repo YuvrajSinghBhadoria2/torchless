@@ -58,7 +58,7 @@ def main() -> None:
     pk = pick(peak, args.threads)
 
     set_threads(args.threads)
-    m = Model(args.model)
+    m = Model(args.model, lazy=True)
     f = Fwd(m, cap=max(256, args.n + 64))
     ids = tokenize(args.model, args.prompt)
 

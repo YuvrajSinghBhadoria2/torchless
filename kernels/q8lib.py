@@ -14,7 +14,7 @@ lib = ctypes.CDLL(str(_LIB))
 _F32P = ctypes.POINTER(ctypes.c_float)
 _CP = ctypes.c_void_p
 
-for _name in ("q8_gemv_fast", "q8_gemv_exact"):
+for _name in ("q8_gemv_fast", "q8_gemv_exact", "q8_gemv_fast_q4"):
     _fn = getattr(lib, _name)
     _fn.argtypes = [_CP, _F32P, ctypes.c_int, ctypes.c_int, _F32P]
     _fn.restype = None
@@ -29,6 +29,8 @@ lib.q8_gemv_batch.argtypes = [
     ctypes.c_int,
 ]
 lib.q8_gemv_batch.restype = None
+lib.q8_gemv_batch_q4.argtypes = list(lib.q8_gemv_batch.argtypes)
+lib.q8_gemv_batch_q4.restype = None
 lib.q8_set_threads.argtypes = [ctypes.c_int]
 lib.q8_set_threads.restype = None
 lib.q8_threads.argtypes = []
@@ -91,6 +93,8 @@ lib.q8_ctx_set_layer.argtypes = (
 lib.q8_ctx_set_layer.restype = None
 lib.q8_ctx_set_embed.argtypes = [_CP, _CP, _CP, _F32P]
 lib.q8_ctx_set_embed.restype = None
+lib.q8_ctx_set_wtype.argtypes = [_CP, ctypes.c_int]
+lib.q8_ctx_set_wtype.restype = None
 lib.q8_ctx_reset.argtypes = [_CP]
 lib.q8_ctx_reset.restype = None
 lib.q8_forward.argtypes = [_CP, ctypes.c_int, ctypes.c_int]
@@ -122,6 +126,25 @@ class Fwd:
         if not self.ctx:
             raise RuntimeError("q8_ctx_create failed")
         self._keep = []  # keep numpy buffers alive
+        # Weight type: the native kernel has one Q8_0 path and one Q4_0 path.
+        # Every matrix must use the same type (the GGUF files we target do).
+        wt = g.tensors["token_embd.weight"]["type"]
+        wq = g.tensors["blk.0.attn_q.weight"]["type"]
+        if "output.weight" in g.tensors:
+            wo = g.tensors["output.weight"]["type"]
+        else:
+            wo = wt
+        if wt == wq == wo == "Q4_0":
+            self.wtype = 1
+        elif wt == wq == wo == "Q8_0":
+            self.wtype = 0
+        else:
+            raise ValueError(
+                "Fwd needs a uniform Q8_0 or Q4_0 model; got "
+                f"token_embd={wt}, attn_q={wq}, output={wo}"
+            )
+        lib.q8_ctx_set_wtype(self.ctx, self.wtype)
+
         tok = g.raw("token_embd.weight")
         outw = g.raw("output.weight") if "output.weight" in g.tensors else tok
         outn = g.dequant("output_norm.weight").astype(np.float32)
@@ -143,8 +166,10 @@ class Fwd:
                 else:
                     b = g.raw(pre + n)
                     biases.append(np.frombuffer(b, dtype="<f4").astype(np.float32))
-            norms = [np.ascontiguousarray(model.layers[i]["attn_norm.weight"], dtype=np.float32),
-                     np.ascontiguousarray(model.layers[i]["ffn_norm.weight"], dtype=np.float32)]
+            # Norms are F32 and tiny; read them from the mmap so a lazy Model
+            # (no fp32 weight materialization) still works.
+            norms = [np.ascontiguousarray(g.dequant(pre + "attn_norm.weight"), dtype=np.float32),
+                     np.ascontiguousarray(g.dequant(pre + "ffn_norm.weight"), dtype=np.float32)]
             self._keep += ws + norms + [b for b in biases if b is not None]
             nq = g.tensors[pre + "attn_q.weight"]["shape"][0]
             nk = g.tensors[pre + "attn_k.weight"]["shape"][0]

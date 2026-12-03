@@ -25,7 +25,7 @@ def main() -> None:
     args = ap.parse_args()
 
     set_threads(args.threads)
-    m = Model(args.model)
+    m = Model(args.model, lazy=True)
     single = Fwd(m, cap=1024)
     bfwd = Fwd(m, cap=1024)
     ids = tokenize(args.model, args.prompt)

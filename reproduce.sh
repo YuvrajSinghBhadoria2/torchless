@@ -17,6 +17,7 @@ BIN="$LLAMA/build/bin"
 MODEL_135="models/smollm2-135m-q8_0.gguf"
 MODEL_2B="models/minicpm5-2b-q8_0.gguf"
 MODEL_17B="models/smollm2-1.7b-q8_0.gguf"
+MODEL_17B_Q4="models/smollm2-1.7b-q4_0.gguf"
 only="${1:-}"
 
 say() { printf '\n\033[1m== %s ==\033[0m\n' "$*"; }
@@ -117,4 +118,21 @@ if [ -f "$MODEL_135" ] && [ -f "$MODEL_17B" ]; then
         --n 64 --gammas 2,3 --threads 6 --rounds 3 2>&1 | tail -8
 else
     skip "speculative decoding (need $MODEL_135 and $MODEL_17B)"
+fi
+
+# --- quantization (Q4_0) --------------------------------------------------
+if [ -f "$MODEL_17B_Q4" ]; then
+    say "quantization: Q8_0 vs Q4_0, same engine (the 1.6x lever)"
+    if [ -f "$MODEL_17B" ]; then
+        "$PYTHON" bench_quant.py --models "$MODEL_17B,$MODEL_17B_Q4" \
+            --threads 6 --n 64 --rounds 3 2>&1 | tail -8
+    else
+        "$PYTHON" bench_quant.py --models "$MODEL_17B_Q4" --threads 6 --n 64 --rounds 1 \
+            2>&1 | tail -6
+    fi
+    say "quantization: batched Q4 forward is bit-exact vs single-token"
+    "$PYTHON" check_batch.py --model "$MODEL_17B_Q4" --batch 6 --n 24 --threads 6 \
+        2>&1 | grep -E "max|mismatch|RESULT" || true
+else
+    skip "quantization (need $MODEL_17B_Q4)"
 fi
