@@ -115,13 +115,14 @@ python3 bench_roofline.py --threads 4
 python3 bench_roofline.py --model models/minicpm5-2b-q8_0.gguf --threads 4
 ```
 
-## Quantization: Q4_0 halves the bytes, and decode is bandwidth-bound
+## Quantization: Q4_0 halves the bytes
 
 The roofline says the only way to go faster is to **read fewer bytes per
 weight**. Q4_0 stores 32 values in **18 bytes** (fp16 scale + 16 packed
 nibbles) instead of Q8_0's **34 bytes** — half the weight traffic. The kernel
-unpacks low/high nibbles, runs `vpmaddubsw` against the int8 activation, and
-subtracts `8·Σx` because each stored nibble means `(nibble − 8)`.
+expands each packed byte to two signed nibbles in `[-8, 7]` (a 128→256-bit
+shuffle), then runs the *same* signed int8 dot as the Q8 path — no correction
+term, full 256-bit width.
 
 **Correctness.** `gguf.py` dequantizes Q4_0 exactly, the batched forward is
 bit-exact vs B single-token forwards (`0.00000` logit diff), and per-step greedy
@@ -135,11 +136,17 @@ output matches llama.cpp on the same Q4_0 file **32/32** (`check_greedy.py
 | Q8_0 | 1.82 GB | 10.31 | 18.8 GB/s | 1.00× |
 | Q4_0 | 0.96 GB | **16.53** | 15.9 GB/s | **1.60×** |
 
-llama.cpp on the same two files: **9.5 tok/s** (Q8_0) and **15.6–17.5 tok/s**
-(Q4_0). The ~1.8× jump is the format, not our kernel — but our from-scratch
-engine lands in the same place. Our Q4 effective bandwidth (15.9 GB/s) is below
-the Q8 path's 18.8 GB/s because nibble unpacking adds arithmetic per byte; that
-gap is the remaining headroom, not a different conclusion.
+Interleaved against llama.cpp on the same Q4_0 file, the two engines track each
+other run-for-run (≈1.0×; we have seen llama.cpp report anywhere from ~14 to
+~20 tok/s purely from host load, and ours moves with it). The ~1.8× jump over
+Q8_0 is the *format*, not a kernel trick.
+
+**Why Q4 does not reach the Q8 bandwidth.** At one thread the Q4 GEMV streams
+**~6.2 GB/s** vs Q8's **~10 GB/s**: unpacking nibbles costs ~3× the arithmetic
+per byte, so Q4 is compute-bound before it is bandwidth-bound and does not scale
+to six threads as cleanly (15.9 vs 18.8 GB/s). llama.cpp closes this with
+four-row-repacked kernels; that is the remaining headroom, and it is a kernel
+change, not a different conclusion.
 
 ```bash
 python3 bench_quant.py --threads 6 --n 64 --rounds 3

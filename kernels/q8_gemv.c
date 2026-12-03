@@ -213,23 +213,17 @@ static inline __m256 mul_sum_i8_pairs_float(const __m256i x, const __m256i y) {
     return _mm256_cvtepi32_ps(p32);
 }
 
-// Q4_0 block dot: unsigned nibbles (0..15) x signed int8. maddubs gives
-// sum(nibble*x); the stored value is (nibble-8), so subtract 8*sum(x).
-// xlo/xhi are the two 16-byte halves of the int8 activation block; xsum8 is
-// precomputed as 8*sum(x). Result is in the low 4 float lanes.
-static inline __m256 u4_i8_dot_ps(const uint8_t *qs, const __m128i xlo,
-                                  const __m128i xhi, int xsum8) {
-    const __m128i q4 = _mm_loadu_si128((const __m128i *)qs);
-    const __m128i m4 = _mm_set1_epi8(0x0F);
-    const __m128i lo = _mm_and_si128(q4, m4);
-    const __m128i hi = _mm_and_si128(_mm_srli_epi16(q4, 4), m4);
-    const __m128i p16 = _mm_add_epi16(_mm_maddubs_epi16(lo, xlo),
-                                      _mm_maddubs_epi16(hi, xhi));
-    __m128i p32 = _mm_madd_epi16(p16, _mm_set1_epi16(1));
-    // The -8*sum(x) correction is for the whole block, so apply it to lane 0
-    // only (not to every lane).
-    p32 = _mm_sub_epi32(p32, _mm_setr_epi32(xsum8, 0, 0, 0));
-    return _mm256_cvtepi32_ps(_mm256_inserti128_si256(_mm256_setzero_si256(), p32, 0));
+// Q4_0 block dot: expand 16 packed bytes to 32 signed values in [-8, 7] (the
+// classic bytes_from_nibbles_32 shuffle), then use the *same* signed int8 dot
+// as the Q8 path. Converting the nibbles to signed first removes the 8*sum(x)
+// correction entirely and lets the dot run full 256-bit.
+static inline __m256 u4_i8_dot_ps(const uint8_t *qs, const __m256i qy) {
+    const __m128i tmp = _mm_loadu_si128((const __m128i *)qs);
+    const __m256i bytes = _mm256_set_m128i(_mm_srli_epi16(tmp, 4), tmp);
+    const __m256i qx = _mm256_sub_epi8(
+        _mm256_and_si256(_mm256_set1_epi8(0x0F), bytes),
+        _mm256_set1_epi8(8));
+    return mul_sum_i8_pairs_float(qx, qy);
 }
 
 static inline void gemv_rows_fast(const block_q8_0 *w, const int8_t *qx,
@@ -315,10 +309,12 @@ static inline void gemv_rows_fast(const block_q8_0 *w, const int8_t *qx,
     }
 }
 
-// Q4_0 single-token row kernel (8-row blocked like the Q8 path).
+// Q4_0 single-token row kernel (8-row blocked like the Q8 path). Nibbles are
+// expanded to signed int8 so the dot is full 256-bit and needs no correction.
 static inline void gemv_rows_q4(const block_q4_0 *w, const int8_t *qx,
                                 const float *xscale, const int *xsum,
                                 int row0, int rows, int nblk, float *out) {
+    (void)xsum;  // no correction term: nibbles are signed before the dot
     int n = 0;
     for (; n + R <= rows; n += R) {
         const block_q4_0 *r0 = w + (size_t)(row0 + n + 0) * nblk;
@@ -335,14 +331,12 @@ static inline void gemv_rows_q4(const block_q4_0 *w, const int8_t *qx,
         __m256 acc6 = _mm256_setzero_ps(), acc7 = _mm256_setzero_ps();
 
         for (int b = 0; b < nblk; b++) {
-            const __m128i xlo = _mm_loadu_si128((const __m128i *)(qx + b * 32));
-            const __m128i xhi = _mm_loadu_si128((const __m128i *)(qx + b * 32 + 16));
-            const int xs8 = 8 * xsum[b];
+            const __m256i qy = _mm256_loadu_si256((const __m256i *)(qx + b * 32));
             const __m256 xs = _mm256_set1_ps(xscale[b]);
 
 #define Q4_ROW(acc, rp)                                                          \
     do {                                                                         \
-        const __m256 pf = u4_i8_dot_ps((rp)[b].qs, xlo, xhi, xs8);               \
+        const __m256 pf = u4_i8_dot_ps((rp)[b].qs, qy);                          \
         const __m256 s = _mm256_mul_ps(_mm256_set1_ps(f16_to_f32((rp)[b].d)), xs); \
         (acc) = _mm256_fmadd_ps(pf, s, (acc));                                   \
     } while (0)
@@ -370,9 +364,8 @@ static inline void gemv_rows_q4(const block_q4_0 *w, const int8_t *qx,
         const block_q4_0 *rp = w + (size_t)(row0 + n) * nblk;
         __m256 acc = _mm256_setzero_ps();
         for (int b = 0; b < nblk; b++) {
-            const __m128i xlo = _mm_loadu_si128((const __m128i *)(qx + b * 32));
-            const __m128i xhi = _mm_loadu_si128((const __m128i *)(qx + b * 32 + 16));
-            const __m256 pf = u4_i8_dot_ps(rp[b].qs, xlo, xhi, 8 * xsum[b]);
+            const __m256i qy = _mm256_loadu_si256((const __m256i *)(qx + b * 32));
+            const __m256 pf = u4_i8_dot_ps(rp[b].qs, qy);
             const __m256 s = _mm256_mul_ps(_mm256_set1_ps(f16_to_f32(rp[b].d)),
                                            _mm256_set1_ps(xscale[b]));
             acc = _mm256_fmadd_ps(pf, s, acc);
@@ -438,7 +431,7 @@ static inline void gemm_rows_fast_dispatch(int B, const block_q8_0 *w,
 // Batched Q4_0: each weight block is loaded once and dotted against all B rows.
 #define GEN_GEMM_Q4(NK)                                                         \
 static inline void gemm_q4_##NK(const block_q4_0 *w, const int8_t *qxb,          \
-                                const float *xsb, const int *xsbs, int row0,     \
+                                const float *xsb, int row0,                      \
                                 int rows, int nblk, float *out, int ostride) {   \
     for (int n = 0; n < rows; n++) {                                             \
         const block_q4_0 *rp = w + (size_t)(row0 + n) * nblk;                    \
@@ -448,10 +441,8 @@ static inline void gemm_q4_##NK(const block_q4_0 *w, const int8_t *qxb,         
             const float wd = f16_to_f32(rp[b].d);                                \
             for (int k = 0; k < NK; k++) {                                       \
                 const int8_t *xk = qxb + ((size_t)k * nblk + b) * 32;            \
-                const __m128i xlo = _mm_loadu_si128((const __m128i *)xk);        \
-                const __m128i xhi = _mm_loadu_si128((const __m128i *)(xk + 16)); \
-                const __m256 pf = u4_i8_dot_ps(rp[b].qs, xlo, xhi,               \
-                                               8 * xsbs[k * nblk + b]);           \
+                const __m256i qy = _mm256_loadu_si256((const __m256i *)xk);      \
+                const __m256 pf = u4_i8_dot_ps(rp[b].qs, qy);                    \
                 acc[k] = _mm256_fmadd_ps(                                        \
                     pf, _mm256_set1_ps(wd * xsb[k * nblk + b]), acc[k]);          \
             }                                                                    \
@@ -470,20 +461,20 @@ GEN_GEMM_Q4(8)
 
 static inline void gemm_q4_dispatch(int B, const block_q4_0 *w,
                                     const int8_t *qxb, const float *xsb,
-                                    const int *xsbs, int row0, int rows,
+                                    int row0, int rows,
                                     int nblk, float *out, int ostride) {
     switch (B) {
-        case 2: gemm_q4_2(w, qxb, xsb, xsbs, row0, rows, nblk, out, ostride); break;
-        case 3: gemm_q4_3(w, qxb, xsb, xsbs, row0, rows, nblk, out, ostride); break;
-        case 4: gemm_q4_4(w, qxb, xsb, xsbs, row0, rows, nblk, out, ostride); break;
-        case 5: gemm_q4_5(w, qxb, xsb, xsbs, row0, rows, nblk, out, ostride); break;
-        case 6: gemm_q4_6(w, qxb, xsb, xsbs, row0, rows, nblk, out, ostride); break;
-        case 7: gemm_q4_7(w, qxb, xsb, xsbs, row0, rows, nblk, out, ostride); break;
-        case 8: gemm_q4_8(w, qxb, xsb, xsbs, row0, rows, nblk, out, ostride); break;
+        case 2: gemm_q4_2(w, qxb, xsb, row0, rows, nblk, out, ostride); break;
+        case 3: gemm_q4_3(w, qxb, xsb, row0, rows, nblk, out, ostride); break;
+        case 4: gemm_q4_4(w, qxb, xsb, row0, rows, nblk, out, ostride); break;
+        case 5: gemm_q4_5(w, qxb, xsb, row0, rows, nblk, out, ostride); break;
+        case 6: gemm_q4_6(w, qxb, xsb, row0, rows, nblk, out, ostride); break;
+        case 7: gemm_q4_7(w, qxb, xsb, row0, rows, nblk, out, ostride); break;
+        case 8: gemm_q4_8(w, qxb, xsb, row0, rows, nblk, out, ostride); break;
         default:
             for (int k = 0; k < B; k++)
                 gemv_rows_q4(w, qxb + (size_t)k * nblk * 32, xsb + (size_t)k * nblk,
-                             xsbs + (size_t)k * nblk, row0, rows, nblk,
+                             NULL, row0, rows, nblk,
                              out + (size_t)k * ostride);
     }
 }
@@ -506,7 +497,6 @@ typedef struct {
     int B;                 // >1: batched path
     const int8_t *qxb;
     const float *xsb;
-    const int *xsbs;       // per-(row, block) sums of x (Q4 only)
     int wtype;             // 0 = Q8_0, 1 = Q4_0
 } job_t;
 
@@ -531,7 +521,6 @@ static size_t g_scratch_k = 0;
 // Scratch for the batched path: B quantized input rows.
 static int8_t *g_qxb = NULL;
 static float *g_xsb = NULL;
-static int *g_xsbs = NULL;
 static size_t g_scratch_bk = 0;   // Kdim capacity
 static size_t g_scratch_bb = 0;   // B capacity
 
@@ -546,7 +535,7 @@ static void run_range(int lo, int hi) {
         if (j->wtype == 1) {
             const block_q4_0 *wq4 = (const block_q4_0 *)j->w[t];
             if (j->B > 1) {
-                gemm_q4_dispatch(j->B, wq4, j->qxb, j->xsb, j->xsbs,
+                gemm_q4_dispatch(j->B, wq4, j->qxb, j->xsb,
                                  a - p, b - a, j->nblk, j->out[t], j->rows[t]);
             } else {
                 gemv_rows_q4(wq4, j->qx, j->xscale, j->xsum,
@@ -683,14 +672,12 @@ static void ensure_scratch_batch(int Kdim, int B) {
     size_t need = (size_t)B * (size_t)Kdim;
     size_t nblk = (size_t)B * ((size_t)Kdim / 32 + 1);
     if (need > g_scratch_bk || (size_t)B > g_scratch_bb) {
-        free(g_qxb); free(g_xsb); free(g_xsbs);
+        free(g_qxb); free(g_xsb);
         void *p = NULL;
         if (posix_memalign(&p, 64, need + 64) != 0) abort();
         g_qxb = (int8_t *)p;
         if (posix_memalign(&p, 64, nblk * sizeof(float)) != 0) abort();
         g_xsb = (float *)p;
-        if (posix_memalign(&p, 64, nblk * sizeof(int)) != 0) abort();
-        g_xsbs = (int *)p;
         g_scratch_bk = need;
         g_scratch_bb = (size_t)B;
     }
@@ -704,7 +691,7 @@ static void dispatch(const void *const *ws, const int *ns, int nt,
                      int wtype) {
     if (g_nthreads == 0) q8_set_threads(0);
     ensure_scratch(K);
-    quantize_x(x, g_qx, g_xscale, wtype ? g_xsum : NULL, K, 127);
+    quantize_x(x, g_qx, g_xscale, NULL, K, 127);
 
     job_t *j = &g_job;
     j->nt = nt;
@@ -715,7 +702,6 @@ static void dispatch(const void *const *ws, const int *ns, int nt,
     j->fast = fast;
     j->B = 1;
     j->wtype = wtype;
-    j->xsbs = NULL;
     int total = 0;
     for (int t = 0; t < nt; t++) {
         j->w[t] = (const block_q8_0 *)ws[t];
@@ -765,7 +751,7 @@ static void dispatch_batch(const void *const *ws, const int *ns, int nt,
     for (int b = 0; b < B; b++)
         quantize_x(xb + (size_t)b * Kdim, g_qxb + (size_t)b * Kdim,
                    g_xsb + (size_t)b * nblk,
-                   wtype ? g_xsbs + (size_t)b * nblk : NULL, Kdim, 127);
+                   NULL, Kdim, 127);
 
     job_t *j = &g_job;
     j->nt = nt;
@@ -778,7 +764,6 @@ static void dispatch_batch(const void *const *ws, const int *ns, int nt,
     j->wtype = wtype;
     j->qxb = g_qxb;
     j->xsb = g_xsb;
-    j->xsbs = g_xsbs;
     int total = 0;
     for (int t = 0; t < nt; t++) {
         j->w[t] = (const block_q8_0 *)ws[t];
