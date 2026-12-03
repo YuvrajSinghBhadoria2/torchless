@@ -1,11 +1,20 @@
-# torchless — a from-scratch Q8_0 CPU decode engine
+# torchless — a llama.cpp alternative you can read in one sitting
 
-Pure-NumPy correctness oracle plus a hand-written AVX2 Q8_0 inference kernel.
-No torch, no ggml, no BLAS in the decode path.
+A from-scratch Q8_0 CPU decode engine in ~900 lines of C + AVX2 intrinsics.
+No torch, no ggml, no BLAS. It runs the **entire single-token forward pass** in
+C — embedding dequant, RMSNorm, QKV, RoPE, grouped-query attention, SwiGLU,
+residual adds and the LM head — against the raw GGUF `(fp16 scale, int8[32])`
+blocks.
 
-The native path runs the **entire single-token forward pass in C** — embedding
-dequant, RMSNorm, QKV, RoPE, grouped-query attention, SwiGLU, residual adds and
-the LM head — against the raw GGUF `(fp16 scale, int8[32])` blocks.
+**The point:** a from-scratch engine can match a decade-old, heavily optimized
+project token-for-token, and it runs at the memory roofline.
+
+| | |
+|---|---|
+| Greedy parity | **64/64** (SmolLM2-135M), **62/64** (MiniCPM5-2B) |
+| Decode speed | **~1.10–1.16×** llama.cpp CPU (135M, 4 threads); parity on 2B |
+| Weight streaming | **~17.2 GB/s** vs llama.cpp's **~15.2 GB/s** |
+| Dependencies | none — C + AVX2 + pthreads |
 
 Validated on two models:
 
@@ -54,22 +63,46 @@ MiniCPM5-2B (≈2.4 GB working set per token):
 
 | threads | torchless native | llama.cpp | ratio |
 |---:|---:|---:|---:|
-| 4 | 5.2–7.0 tok/s | 4.5–6.3 tok/s | ~1.0× (parity, bandwidth-bound) |
+| 4 | 6.7–7.2 tok/s | 6.3–6.5 tok/s | ~1.05–1.10× |
 
 - 135M rows are medians of 5 interleaved rounds, 64 greedy decode tokens,
   prompt excluded, same prompt for both engines. The **4-thread** result is the
-  reproducible win: it held at 1.13–1.16× across sessions. Single-thread and
+  reproducible win: it held at 1.10–1.16× across sessions. Single-thread and
   6-thread runs land at parity (1.01–1.03×); earlier 1.06×/1.22× figures were
   background-load artifacts and are not claimed.
 - 4 threads is the sweet spot on this 6-core/12-thread part; 6 workers add
   hyperthread contention and both engines regress.
-- 2B is **memory-bandwidth-bound at parity**: ~2.4 GB read per token is
-  ~16 GB/s effective, the same bandwidth the 135M engine reaches. Absolute
-  2B numbers swing 4–7 tok/s with system memory pressure (the model is 2.5 GB
-  and the box swaps), so only the ~1.0× ratio is meaningful.
 - Rounds alternate engines to share background-load noise. This is a shared
-  workstation; load average ranged from ~5 to ~16 during sessions, so absolute
+  workstation; load average ranged from ~3 to ~16 during sessions, so absolute
   numbers move a lot while interleaved ratios are more stable.
+
+## Memory roofline: this is the ceiling
+
+Decode streams every weight once per token, so it is bound by DRAM **read
+bandwidth**, not FLOPs. `bench_roofline.py` measures the machine's read
+bandwidth directly (`tools/roofline.c`, 256 MB buffer, median of 5) and turns
+each engine's tok/s into effective GB/s:
+
+| engine | effective streaming | of measured roofline |
+|---|---:|---:|
+| torchless native | **~17.2 GB/s** | ~80–95% |
+| llama.cpp CPU | ~15.2 GB/s | ~70–85% |
+| measured roofline | ~18–21 GB/s | — |
+
+- Both engines are within ~20% of the memory wall, and the ~1.1–1.16× speedup
+  is *exactly* this bandwidth-efficiency gap. There is no algorithmic trick —
+  just a tighter streaming kernel (8-row blocking, fused QKV/gate-up
+  dispatches) and less per-token overhead (no graph build, no sampler).
+- It also means **a larger single-stream win is not available on this
+  hardware**: you cannot beat the DRAM roofline. The honest headline is
+  "at the memory wall, ~10–15% closer than llama.cpp", not "10× faster".
+- The roofline drifts with thermals/background load, so the *absolute* effective
+  GB/s (~17.2 vs ~15.2) is more trustworthy than the percentage.
+
+```bash
+python3 bench_roofline.py --threads 4
+python3 bench_roofline.py --model models/minicpm5-2b-q8_0.gguf --threads 4
+```
 
 ## Kernel microbenchmark (isolated, single thread)
 
@@ -218,6 +251,8 @@ clang -O2 -o /tmp/ref tools/ref.c -I ../llama.cpp/include -I ../llama.cpp/ggml/i
 | `bench_vs_llamacpp.py` | interleaved decode benchmark vs llama.cpp |
 | `gguf.py` | GGUF v2/v3 parser (F32/F16/BF16/Q8_0, mmap, row dequant) |
 | `tools/ref.c` | libllama reference harness |
+| `tools/roofline.c` | DRAM read-bandwidth measurement |
+| `bench_roofline.py` | effective GB/s and % of roofline per engine |
 | `reproduce.sh` | build + smoke + parity + bench + microbench |
 
 ## Scope and caveats

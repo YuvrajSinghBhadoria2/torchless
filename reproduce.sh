@@ -88,6 +88,15 @@ else
     skip "head-to-head (need models + $BIN/llama-cli)"
 fi
 
+# --- roofline -------------------------------------------------------------
+if [ "$have_models" = 1 ] && [ -x "$BIN/llama-cli" ]; then
+    say "roofline: effective GB/s vs measured memory ceiling"
+    GGML_METAL_DEVICES=0 "$PYTHON" bench_roofline.py \
+        --model "$MODEL_135" --threads 4 --rounds 3 2>&1 | tail -8
+else
+    skip "roofline (need models + $BIN/llama-cli)"
+fi
+
 # --- microbench -----------------------------------------------------------
 if [ -f "$BIN/libggml-cpu.dylib" ]; then
     say "microbench: single-thread GEMV vs ggml vec_dot"

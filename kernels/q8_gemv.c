@@ -36,6 +36,13 @@ typedef struct __attribute__((packed)) {
 #ifndef Q8_PREFETCH
 #define Q8_PREFETCH 0
 #endif
+// Software-prefetch distance in Q8_0 blocks (0 = off). Real decode streams every
+// weight from DRAM once per token, so a distance that covers ~100 ns of latency
+// (tens of blocks) matters more than the 2-block value used when this was a
+// cache-resident experiment.
+#ifndef Q8_PREFETCH_DIST
+#define Q8_PREFETCH_DIST 0
+#endif
 #define MAX_THREADS 32
 #define MAX_TENSORS 8
 
@@ -220,16 +227,23 @@ static inline void gemv_rows_fast(const block_q8_0 *w, const int8_t *qx,
         for (int b = 0; b < nblk; b++) {
             const __m256i x8 = _mm256_loadu_si256((const __m256i *)(qx + b * 32));
             const __m256 xs = _mm256_set1_ps(xscale[b]);
-#if Q8_PREFETCH
-            if (b + 2 < nblk) {
-                _mm_prefetch((const char *)(r0[b + 2].qs), _MM_HINT_T0);
-                _mm_prefetch((const char *)(r1[b + 2].qs), _MM_HINT_T0);
-                _mm_prefetch((const char *)(r2[b + 2].qs), _MM_HINT_T0);
-                _mm_prefetch((const char *)(r3[b + 2].qs), _MM_HINT_T0);
-                _mm_prefetch((const char *)(r4[b + 2].qs), _MM_HINT_T0);
-                _mm_prefetch((const char *)(r5[b + 2].qs), _MM_HINT_T0);
-                _mm_prefetch((const char *)(r6[b + 2].qs), _MM_HINT_T0);
-                _mm_prefetch((const char *)(r7[b + 2].qs), _MM_HINT_T0);
+#if Q8_PREFETCH_DIST > 0
+#define Q8_PD Q8_PREFETCH_DIST
+#elif Q8_PREFETCH
+#define Q8_PD 2
+#else
+#define Q8_PD 0
+#endif
+#if Q8_PD > 0
+            if (b + Q8_PD < nblk) {
+                _mm_prefetch((const char *)(r0[b + Q8_PD].qs), _MM_HINT_T0);
+                _mm_prefetch((const char *)(r1[b + Q8_PD].qs), _MM_HINT_T0);
+                _mm_prefetch((const char *)(r2[b + Q8_PD].qs), _MM_HINT_T0);
+                _mm_prefetch((const char *)(r3[b + Q8_PD].qs), _MM_HINT_T0);
+                _mm_prefetch((const char *)(r4[b + Q8_PD].qs), _MM_HINT_T0);
+                _mm_prefetch((const char *)(r5[b + Q8_PD].qs), _MM_HINT_T0);
+                _mm_prefetch((const char *)(r6[b + Q8_PD].qs), _MM_HINT_T0);
+                _mm_prefetch((const char *)(r7[b + Q8_PD].qs), _MM_HINT_T0);
             }
 #endif
 
