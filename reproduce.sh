@@ -16,6 +16,7 @@ LLAMA="${LLAMA:-../llama.cpp}"
 BIN="$LLAMA/build/bin"
 MODEL_135="models/smollm2-135m-q8_0.gguf"
 MODEL_2B="models/minicpm5-2b-q8_0.gguf"
+MODEL_17B="models/smollm2-1.7b-q8_0.gguf"
 only="${1:-}"
 
 say() { printf '\n\033[1m== %s ==\033[0m\n' "$*"; }
@@ -106,4 +107,14 @@ if [ -f "$BIN/libggml-cpu.dylib" ]; then
         -Wl,-rpath,"$PWD/$BIN" -lm -lpthread && /tmp/torchless_mb
 else
     skip "microbench (need $BIN/libggml-cpu.dylib)"
+fi
+
+# --- speculative decoding -------------------------------------------------
+if [ -f "$MODEL_135" ] && [ -f "$MODEL_17B" ]; then
+    say "speculative decoding: 1.7B target + 135M draft (token-identical)"
+    "$PYTHON" check_batch.py --model "$MODEL_135" 2>&1 | grep -E "max|mismatch|RESULT" || true
+    "$PYTHON" spec_decode.py --target "$MODEL_17B" --draft "$MODEL_135" \
+        --n 64 --gammas 2,3 --threads 6 --rounds 3 2>&1 | tail -8
+else
+    skip "speculative decoding (need $MODEL_135 and $MODEL_17B)"
 fi

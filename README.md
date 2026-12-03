@@ -13,6 +13,7 @@ project token-for-token, and it runs at the memory roofline.
 |---|---|
 | Greedy parity | **64/64** (SmolLM2-135M), **62/64** (MiniCPM5-2B) |
 | Decode speed | **~1.10–1.16×** llama.cpp CPU (135M, 4 threads); parity on 2B |
+| Speculative decode | **~1.25×** over plain (1.7B + 135M draft), **token-identical** |
 | Weight streaming | **~17.2 GB/s** vs llama.cpp's **~15.2 GB/s** |
 | Dependencies | none — C + AVX2 + pthreads |
 
@@ -35,6 +36,9 @@ curl -L -o models/smollm2-135m-q8_0.gguf \
 # MiniCPM5-2B Q8_0 (2.68 GB)
 curl -L -o models/minicpm5-2b-q8_0.gguf \
   https://huggingface.co/openbmb/MiniCPM5-2B-GGUF/resolve/main/MiniCPM5-2B-Q8_0.gguf
+# SmolLM2-1.7B Q8_0 (1.82 GB) — speculative-decoding target
+curl -L -o models/smollm2-1.7b-q8_0.gguf \
+  https://huggingface.co/bartowski/SmolLM2-1.7B-Instruct-GGUF/resolve/main/SmolLM2-1.7B-Instruct-Q8_0.gguf
 ```
 
 | file | bytes | sha256 |
@@ -102,6 +106,71 @@ each engine's tok/s into effective GB/s:
 ```bash
 python3 bench_roofline.py --threads 4
 python3 bench_roofline.py --model models/minicpm5-2b-q8_0.gguf --threads 4
+```
+
+## Speculative decoding: read the weights once, verify many tokens
+
+The roofline says single-stream decode is bound by DRAM bandwidth, because every
+token re-reads the whole model. The only way past that wall is to **read the
+weights less often**. Speculative decoding does exactly that: a small *draft*
+model proposes several tokens, and the big *target* model verifies all of them
+in **one batched weight pass**. With greedy acceptance the output is
+**token-identical** to the target's own greedy decode — it is an exact
+acceleration, not an approximation.
+
+- draft: `SmolLM2-135M` Q8_0 (same tokenizer/vocab as the target — required)
+- target: `SmolLM2-1.7B` Q8_0
+- verifier: `q8_forward_batch()` — a batched Q8_0 GEMM that loads each weight
+  block once and dots it against all `B` input rows (`GEN_GEMM_FAST(2..8)`).
+
+**Correctness.** The batched forward is *bit-exact* against `B` single-token
+forwards (`check_batch.py`: max |logit diff| `0.00000`, 0 argmax mismatches on
+135M and 2B). The speculative decoder then matches the target's plain greedy
+stream **64/64** tokens at every gamma tested. Greedy speculative decoding is
+exact, and the measurement confirms it.
+
+**Measured (i7-9750H, 6 threads, 1.7B target + 135M draft, 64 tokens):**
+
+| gamma | tok/s | vs plain | draft acceptance | tokens/round | parity |
+|---:|---:|---:|---:|---:|---:|
+| 2 | 10.98 | **1.24×** | 70.3% | 1.73 | 64/64 |
+| 3 | 10.87 | 1.23× | 60.3% | 2.21 | 64/64 |
+| 4 | 9.24 | 1.13× | 46.9% | 2.37 | 64/64 |
+| 6 | 7.98 | 0.98× | 38.5% | 2.46 | 64/64 |
+
+Plain greedy target on the same run: **8.83 tok/s**. Run-to-run range on this
+shared host is ~1.2–1.4×; acceptance and parity are exact, timing drifts with
+background load.
+
+**Why it is ~1.3× and not 3×.** Two measured facts cap it:
+
+1. **Acceptance.** The 135M draft only agrees with the 1.7B target ~60–70% of
+   the time, and acceptance decays fast with gamma (70% → 60% → 47% → 38%).
+   Tokens per round is therefore ~2, not ~6.
+2. **The verifier goes compute-bound.** A single token is bandwidth-bound
+   (92 ms ≈ 20 GB/s, i.e. the roofline). Batching helps per *token* (B=4 is
+   0.41× the per-token cost) but the *round* cost still grows (B=4 = 1.64×,
+   B=6 = 2.19× of one token). Past B≈4 the CPU is doing arithmetic, not
+   waiting on memory, so a bigger gamma costs more than it saves.
+
+The honest ceiling on this hardware is therefore ~1.4–1.6×, not the 2–3× you
+see on GPUs (where the batch stays bandwidth-bound to much larger B, and a
+same-family draft accepts far more often). A third-party 360M draft was tried
+and was *worse* (≈40% acceptance — a different training recipe), so the 135M
+stays.
+
+**Same-machine comparison.** llama.cpp has its own speculative decoder
+(`-md` / `--spec-draft-n-max`). On these exact models it runs at 9.0 / 7.4 /
+8.6 tok/s for gamma 3 / 5 / 8 — i.e. **slower than its own plain 9.5 tok/s**.
+The regime caps it for everyone; torchless still gets a real ~1.25× because the
+batched verifier is a single fused pass with no graph rebuild.
+
+```bash
+# build, then:
+python3 spec_decode.py --target models/smollm2-1.7b-q8_0.gguf \
+    --draft models/smollm2-135m-q8_0.gguf --n 64 --gammas 2,3,4 --threads 6
+python3 bench_batch_cost.py --model models/smollm2-1.7b-q8_0.gguf --threads 6
+python3 check_batch.py --model models/smollm2-1.7b-q8_0.gguf
 ```
 
 ## Kernel microbenchmark (isolated, single thread)
@@ -242,23 +311,30 @@ clang -O2 -o /tmp/ref tools/ref.c -I ../llama.cpp/include -I ../llama.cpp/ggml/i
 
 | file | role |
 |---|---|
-| `kernels/q8_gemv.c` | AVX2 Q8_0 GEMV + full C token forward + thread pool |
+| `kernels/q8_gemv.c` | AVX2 Q8_0 GEMV + batched GEMM + full C forward + thread pool |
 | `kernels/microbench.c` | isolated single-thread GEMV vs ggml `vec_dot` |
-| `kernels/q8lib.py` | ctypes binding (`gemv`, `gemv_batch`, `Fwd`, `set_threads`) |
+| `kernels/q8lib.py` | ctypes binding (`gemv`, `gemv_batch`, `Fwd`, `forward_batch`, `set_threads`) |
 | `model.py` | NumPy forward (oracle) + cached decode path |
 | `engine.py` | Q8_0 GEMV/GEMM, C or NumPy backend |
+| `spec_decode.py` | greedy speculative decoder (draft propose → batched verify → exact accept) |
+| `check_batch.py` | batched-forward vs single-token parity (bit-exact) |
+| `bench_batch_cost.py` | per-token cost of B=1..8 batched forward (the spec premise) |
+| `prompt_sweep.py` | acceptance rate across prompts and gamma |
 | `check_greedy.py` | per-step greedy parity vs libllama |
 | `bench_vs_llamacpp.py` | interleaved decode benchmark vs llama.cpp |
 | `gguf.py` | GGUF v2/v3 parser (F32/F16/BF16/Q8_0, mmap, row dequant) |
 | `tools/ref.c` | libllama reference harness |
 | `tools/roofline.c` | DRAM read-bandwidth measurement |
+| `tools/gemm_micro.c` | batched-GEMM physics microbench (K sequential vs 1 batched pass) |
 | `bench_roofline.py` | effective GB/s and % of roofline per engine |
 | `reproduce.sh` | build + smoke + parity + bench + microbench |
 
 ## Scope and caveats
 
-- Single-token **decode** only. Prefill (T > 1) still uses the NumPy path and is
-  slow; it is not part of the claim.
+- **Decode** is the claim. Prompt prefill now has a batched C path
+  (`q8_forward_batch`) but the benchmark numbers above are decode-only.
+- Speculative decoding is exact for **greedy** sampling and token-identical to
+  the target's greedy decode. It is not wired into the interactive sampler.
 - The C fast path uses int8-quantized activations (`x`), so logits differ from
   the fp32 oracle by ~0.2–0.9 max depending on model depth. Greedy argmax is
   unchanged over 64 tokens on the 135M model and 62/64 on the 2B model.

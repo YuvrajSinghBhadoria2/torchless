@@ -97,6 +97,14 @@ lib.q8_forward.argtypes = [_CP, ctypes.c_int, ctypes.c_int]
 lib.q8_forward.restype = ctypes.c_int
 lib.q8_ctx_logits.argtypes = [_CP]
 lib.q8_ctx_logits.restype = _F32P
+lib.q8_forward_batch.argtypes = [_CP, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
+lib.q8_forward_batch.restype = ctypes.c_int
+lib.q8_ctx_logits_batch.argtypes = [_CP, ctypes.c_int]
+lib.q8_ctx_logits_batch.restype = _F32P
+lib.q8_ctx_set_len.argtypes = [_CP, ctypes.c_int]
+lib.q8_ctx_set_len.restype = None
+lib.q8_ctx_len.argtypes = [_CP]
+lib.q8_ctx_len.restype = ctypes.c_int
 
 
 class Fwd:
@@ -160,6 +168,21 @@ class Fwd:
 
     def step(self, token: int, pos: int) -> int:
         return lib.q8_forward(self.ctx, int(token), int(pos))
+
+    def forward_batch(self, tokens: list[int], pos: int) -> int:
+        """Run B tokens at positions pos..pos+B-1 in one weight pass."""
+        arr = (ctypes.c_int * len(tokens))(*[int(t) for t in tokens])
+        return lib.q8_forward_batch(self.ctx, arr, int(pos), len(tokens))
+
+    def logits_batch(self, i: int) -> np.ndarray:
+        p = lib.q8_ctx_logits_batch(self.ctx, int(i))
+        return np.ctypeslib.as_array(p, shape=(self.n_vocab,))
+
+    def set_len(self, n: int) -> None:
+        lib.q8_ctx_set_len(self.ctx, int(n))
+
+    def length(self) -> int:
+        return lib.q8_ctx_len(self.ctx)
 
     def logits(self) -> np.ndarray:
         p = lib.q8_ctx_logits(self.ctx)
