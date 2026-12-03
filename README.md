@@ -24,27 +24,29 @@ SmolLM2-135M (143 MB working set per token):
 
 | threads | torchless native | llama.cpp | ratio |
 |---:|---:|---:|---:|
-| 1 | 53.1 tok/s | 50.2 tok/s | **1.06×** |
-| 4 | 108.0 tok/s | 93.0 tok/s | **1.16×** |
-| 6 | 105.8 tok/s | 86.9 tok/s | **1.22×** |
+| 1 | 57.6 tok/s | 57.1 tok/s | 1.01× |
+| 4 | 120.9 tok/s | 104.5 tok/s | **1.16×** |
+| 6 | 106.2 tok/s | 103.6 tok/s | 1.03× |
 
 MiniCPM5-2B (≈2.4 GB working set per token):
 
 | threads | torchless native | llama.cpp | ratio |
 |---:|---:|---:|---:|
-| 1 | 3.27 tok/s | 3.17 tok/s | 1.03× |
-| 4 | 6.2–7.0 tok/s | 6.2–6.3 tok/s | 1.00–1.12× |
-| 6 | 6.4 tok/s | 6.66 tok/s | 0.96× |
+| 4 | 5.2–7.0 tok/s | 4.5–6.3 tok/s | ~1.0× (parity, bandwidth-bound) |
 
 - 135M rows are medians of 5 interleaved rounds, 64 greedy decode tokens,
-  prompt excluded, same prompt for both engines.
-- Against `llama-bench -p 0 -n 64 -t 4` (96.6 / 95.7 / 93.3 tok/s over 3 runs),
-  the 4-thread 135M result is **~1.13×**.
-- 2B is **memory-bandwidth-bound at parity**: ~2.4 GB read per token in ~0.15 s
-  is ~16 GB/s effective, the same effective bandwidth the 135M engine reaches.
-  There is little headroom to beat llama.cpp at this size on this box.
+  prompt excluded, same prompt for both engines. The **4-thread** result is the
+  reproducible win: it held at 1.13–1.16× across sessions. Single-thread and
+  6-thread runs land at parity (1.01–1.03×); earlier 1.06×/1.22× figures were
+  background-load artifacts and are not claimed.
+- 4 threads is the sweet spot on this 6-core/12-thread part; 6 workers add
+  hyperthread contention and both engines regress.
+- 2B is **memory-bandwidth-bound at parity**: ~2.4 GB read per token is
+  ~16 GB/s effective, the same bandwidth the 135M engine reaches. Absolute
+  2B numbers swing 4–7 tok/s with system memory pressure (the model is 2.5 GB
+  and the box swaps), so only the ~1.0× ratio is meaningful.
 - Rounds alternate engines to share background-load noise. This is a shared
-  workstation; load average ranged from ~7 to ~15 during sessions, so absolute
+  workstation; load average ranged from ~5 to ~16 during sessions, so absolute
   numbers move a lot while interleaved ratios are more stable.
 
 ## Correctness vs llama.cpp
