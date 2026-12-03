@@ -49,6 +49,40 @@ MiniCPM5-2B (≈2.4 GB working set per token):
   workstation; load average ranged from ~5 to ~16 during sessions, so absolute
   numbers move a lot while interleaved ratios are more stable.
 
+## Kernel microbenchmark (isolated, single thread)
+
+Where does the 4-thread win come from? `kernels/microbench.c` compares the two
+inner loops directly on the same Q8_0 matrix, one thread, with no thread pool
+or model overhead. ggml's Q8_0 `vec_dot` processes one output row per call
+(`nrc == 1`), so looping it over rows *is* ggml's single-thread GEMV inner loop.
+
+| shape | size | ours | ggml | ratio |
+|---|---:|---:|---:|---:|
+| cache-resident | 1.1 MB | 15.5 GB/s | 12.3 GB/s | **1.25×** |
+| 2B attention | 4.5 MB (L3) | 11.6 GB/s | 10.1 GB/s | **1.15×** |
+| 135M LM head | 30 MB | 6.4 GB/s | 6.7 GB/s | ~0.95× |
+| DRAM stream | 71 MB | 6.3 GB/s | 6.9 GB/s | ~0.91× |
+
+- **Compute/cache-bound:** the 8-row block wins 1.15–1.27× by sharing the x
+  load and quantization across 8 rows and giving the core more independent
+  work (ILP).
+- **Bandwidth-bound:** both engines saturate the memory bus, so it is parity
+  (ours runs a few percent slower on the largest streams). No kernel beats
+  DRAM bandwidth.
+- So the full-model 4-thread win is a **systems** win — persistent thread
+  pool, spin-then-block barrier, fused QKV / gate-up dispatches, and no
+  per-token graph build or sampler — not extra single-core bandwidth. That is
+  also why the advantage appears at 4 threads rather than 1.
+
+Reproduce:
+
+```bash
+clang -O3 -mavx2 -mf16c -mfma -o /tmp/mb kernels/microbench.c kernels/q8_gemv.c \
+  ../llama.cpp/build/bin/libggml-cpu.dylib ../llama.cpp/build/bin/libggml-base.dylib \
+  ../llama.cpp/build/bin/libggml.dylib -Wl,-rpath,$PWD/../llama.cpp/build/bin -lm -lpthread
+/tmp/mb
+```
+
 ## Correctness vs llama.cpp
 
 Per-step greedy check: feed each llama.cpp token back into the engine and
@@ -145,6 +179,7 @@ clang -O2 -o /tmp/ref tools/ref.c -I ../llama.cpp/include -I ../llama.cpp/ggml/i
 | file | role |
 |---|---|
 | `kernels/q8_gemv.c` | AVX2 Q8_0 GEMV + full C token forward + thread pool |
+| `kernels/microbench.c` | isolated single-thread GEMV vs ggml `vec_dot` |
 | `kernels/q8lib.py` | ctypes binding (`gemv`, `gemv_batch`, `Fwd`, `set_threads`) |
 | `model.py` | NumPy forward (oracle) + cached decode path |
 | `engine.py` | Q8_0 GEMV/GEMM, C or NumPy backend |
