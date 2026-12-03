@@ -14,6 +14,28 @@ Validated on two models:
 | SmolLM2-135M-Instruct Q8_0 | 30 | 576 | 9 / 3 | 49,152 | tied embeddings |
 | MiniCPM5-2B Q8_0 | 42 | 2048 | 16 / 2 | 130,560 | **untied** `output.weight` |
 
+### Models
+
+Put both GGUFs under `torchless/models/` (git-ignored):
+
+```bash
+mkdir -p models
+# SmolLM2-135M-Instruct Q8_0 (145 MB)
+curl -L -o models/smollm2-135m-q8_0.gguf \
+  https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct-GGUF/resolve/main/smollm2-135m-instruct-q8_0.gguf
+# MiniCPM5-2B Q8_0 (2.68 GB)
+curl -L -o models/minicpm5-2b-q8_0.gguf \
+  https://huggingface.co/openbmb/MiniCPM5-2B-GGUF/resolve/main/MiniCPM5-2B-Q8_0.gguf
+```
+
+| file | bytes | sha256 |
+|---|---:|---|
+| `smollm2-135m-q8_0.gguf` | 144,811,360 | `5a139571…6bba83` |
+| `minicpm5-2b-q8_0.gguf` | 2,679,710,688 | `c5415f89…baba078` |
+
+Full hashes: `5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83`
+and `c5415f8989bf88a8288f1b55a3cc371af53c07b0faa220a63bd7a990cfaba078`.
+
 ## Result: decode throughput vs llama.cpp CPU (same laptop, same file)
 
 Machine: Intel i7-9750H (6 physical / 12 logical cores, AVX2 + F16C + FMA, no
@@ -144,6 +166,15 @@ Memory read per token: ~143 MB for 135M (113 MB blocks + 30 MB LM head) and
 
 ## Reproduce
 
+One-shot (builds, then runs whatever is available; skips missing pieces):
+
+```bash
+cd torchless
+./reproduce.sh                 # or: PYTHON=/usr/local/bin/python3 ./reproduce.sh
+```
+
+Or step by step:
+
 ```bash
 cd torchless
 
@@ -187,6 +218,7 @@ clang -O2 -o /tmp/ref tools/ref.c -I ../llama.cpp/include -I ../llama.cpp/ggml/i
 | `bench_vs_llamacpp.py` | interleaved decode benchmark vs llama.cpp |
 | `gguf.py` | GGUF v2/v3 parser (F32/F16/BF16/Q8_0, mmap, row dequant) |
 | `tools/ref.c` | libllama reference harness |
+| `reproduce.sh` | build + smoke + parity + bench + microbench |
 
 ## Scope and caveats
 
