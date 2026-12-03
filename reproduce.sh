@@ -133,6 +133,8 @@ if [ -f "$MODEL_17B_Q4" ]; then
     say "quantization: batched Q4 forward is bit-exact vs single-token"
     "$PYTHON" check_batch.py --model "$MODEL_17B_Q4" --batch 6 --n 24 --threads 6 \
         2>&1 | grep -E "max|mismatch|RESULT" || true
+    say "demo: live memory-roofline meter (Q4_0, 16 tokens)"
+    "$PYTHON" demo.py --model "$MODEL_17B_Q4" --n 16 --threads 6 --ascii 2>&1 | tail -6
 else
     skip "quantization (need $MODEL_17B_Q4)"
 fi

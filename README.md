@@ -19,6 +19,29 @@ bytes with Q4_0 for a real 1.6×.
 | Weight streaming | **~18.8 GB/s** (Q8) / **~15.9 GB/s** (Q4) vs llama.cpp's **~15.2 GB/s** |
 | Dependencies | none — C + AVX2 + pthreads |
 
+### Watch the memory wall
+
+`demo.py` streams a real completion and prints, per token, the bytes read, the
+effective GB/s, and a live bar against this machine's measured DRAM ceiling:
+
+```
+torchless — smollm2-1.7b-q4_0.gguf  ·  0.96 GB streamed per token
+measured DRAM read ceiling (6 threads): 17.7 GB/s
+  token   ms     GB/s    of ceiling
+    1   72.0   13.4   ########################........   75.7%  '2'
+    4   63.8   15.1   ###########################.....   85.3%  ' is'
+    9   64.0   15.0   ###########################.....   85.1%  '\n'
+
+Q: What is 2+2? A: 2+2 is 4.
+
+median 13.89 tok/s  ·  13.4 GB/s  ·  76% of the memory wall
+```
+
+```bash
+python3 demo.py                       # Q4_0 1.7B, live roofline
+python3 demo.py --model models/smollm2-1.7b-q8_0.gguf --n 48
+```
+
 Validated on two models:
 
 | model | layers | embd | heads (Q/KV) | vocab | notes |
@@ -374,6 +397,7 @@ clang -O2 -o /tmp/ref tools/ref.c -I ../llama.cpp/include -I ../llama.cpp/ggml/i
 | `check_greedy.py` | per-step greedy parity vs libllama |
 | `bench_vs_llamacpp.py` | interleaved decode benchmark vs llama.cpp |
 | `bench_quant.py` | same-engine Q8_0 vs Q4_0 decode benchmark (the quant headline) |
+| `demo.py` | live roofline demo: per-token GB/s vs measured DRAM ceiling |
 | `probe_gguf_remote.py` | inspect a remote GGUF's tensor types over HTTP Range (no download) |
 | `gguf.py` | GGUF v2/v3 parser (F32/F16/BF16/**Q8_0/Q4_0**, mmap, row dequant) |
 | `tools/ref.c` | libllama reference harness |
