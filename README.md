@@ -1,425 +1,241 @@
-# torchless — a llama.cpp alternative you can read in one sitting
+# torchless — Q8_0/Q4_0 LLM inference from scratch (C + AVX2, no torch, no ggml)
 
-A from-scratch **Q8_0 / Q4_0** CPU decode engine in ~1,000 lines of C + AVX2
-intrinsics. No torch, no ggml, no BLAS. It runs the **entire single-token
-forward pass** in C — embedding dequant, RMSNorm, QKV, RoPE, grouped-query
-attention, SwiGLU, residual adds and the LM head — against the raw GGUF
-`(fp16 scale, quantized)` blocks.
+From-scratch CPU AVX2 Q8_0 LLM decode engine — no torch, no ggml. Full token forward pass in C, greedy parity with llama.cpp, reproducible benchmarks.
 
-**The point:** a from-scratch engine can match a decade-old, heavily optimized
-project token-for-token, and it runs at the memory roofline — then halve the
-bytes with Q4_0 for a real 1.6×.
+A single-sequence decoder that runs the **entire token forward pass** in C against raw GGUF blocks — embedding dequant, RMSNorm, QKV, RoPE, grouped-query attention, SwiGLU, residuals, and the LM head — with no PyTorch, no ggml, no BLAS, and no CUDA.
 
-| | |
-|---|---|
-| Greedy parity | **64/64** (SmolLM2-135M), **62/64** (MiniCPM5-2B) |
-| Decode speed | **~1.10–1.16×** llama.cpp CPU (135M, 4 threads); parity on 2B |
-| Q4_0 decode | **1.60×** over Q8_0 (1.7B: 16.5 vs 10.3 tok/s), **32/32** parity vs llama.cpp |
-| Speculative decode | **~1.25×** over plain Q8 (1.7B + 135M draft), **token-identical** |
-| Weight streaming | **~18.8 GB/s** (Q8) / **~15.9 GB/s** (Q4) vs llama.cpp's **~15.2 GB/s** |
-| Dependencies | none — C + AVX2 + pthreads |
+> Measured on an i7-9750H (6C/12T, macOS, AVX2 + F16C + FMA), CPU only (`-ngl 0`), against llama.cpp build `76f186d`:
+> **64/64 greedy parity** (SmolLM2-135M), **1.10–1.16×** llama.cpp decode at four threads,
+> **1.60×** from Q4_0, **18.8 GB/s** effective Q8_0 stream against an 18–21 GB/s DRAM wall.
 
-### Watch the memory wall
+📖 **Research note:** [Torchless on the LLM Inference Blog](https://yuvrajsinghbhadoria2.github.io/llm-inference-blog/torchless/) — the block formats, the AVX2 kernel, the roofline, and where the numbers stop.
 
-`demo.py` streams a real completion and prints, per token, the bytes read, the
-effective GB/s, and a live bar against this machine's measured DRAM ceiling:
+## What this is
 
-```
-torchless — smollm2-1.7b-q4_0.gguf  ·  0.96 GB streamed per token
-measured DRAM read ceiling (6 threads): 17.7 GB/s
-  token   ms     GB/s    of ceiling
-    1   72.0   13.4   ########################........   75.7%  '2'
-    4   63.8   15.1   ###########################.....   85.3%  ' is'
-    9   64.0   15.0   ###########################.....   85.1%  '\n'
+- **GGUF v2/v3 parser** with mmap for Q8_0, Q4_0, F16, F32, and BF16; row dequant on demand.
+- **AVX2 Q8_0 GEMV** processing eight output rows per activation load, using the `vpmaddubsw` sign trick (`|x|` against `w·sign(x)`).
+- **Q4_0 GEMV**: packed nibbles expanded with a 128→256-bit shuffle, then the same signed int8 dot.
+- **Full C forward pass**: fused QKV and gate/up dispatches, RoPE, GQA with an in-place KV cache, SwiGLU, residuals, final RMSNorm, LM head, argmax.
+- **Persistent thread pool** with a spin-then-block barrier instead of a pthread condition variable per dispatch.
+- **Batched verifier** (`q8_forward_batch`) for exact greedy speculative decoding.
+- **NumPy oracle** and per-step greedy parity checks against libllama.
+- **Reproducible benchmarks**: vs llama.cpp, roofline, quantization, batch cost, and speculation.
 
-Q: What is 2+2? A: 2+2 is 4.
+## Figures
 
-median 13.89 tok/s  ·  13.4 GB/s  ·  76% of the memory wall
-```
+![Decode architecture](assets/torchless-architecture.png)
 
-```bash
-python3 demo.py                       # Q4_0 1.7B, live roofline
-python3 demo.py --model models/smollm2-1.7b-q8_0.gguf --n 48
-```
+*Figure 1.* The decode path and the operations inside one transformer block (SmolLM2-1.7B: 24 layers, dim 2,048, FFN 8,192, 32 query / 32 KV heads, head dim 64, vocabulary 49,152). QKV and gate/up share one dispatch.
 
-Validated on two models:
+![Block formats](assets/torchless-block-formats.png)
 
-| model | layers | embd | heads (Q/KV) | vocab | notes |
-|---|---:|---:|---|---:|---|
-| SmolLM2-135M-Instruct Q8_0 | 30 | 576 | 9 / 3 | 49,152 | tied embeddings |
-| MiniCPM5-2B Q8_0 | 42 | 2048 | 16 / 2 | 130,560 | **untied** `output.weight` |
+*Figure 2.* Q8_0 and Q4_0 block layouts. A 34-byte Q8_0 block holds 32 int8 weights; an 18-byte Q4_0 block holds the same 32 values as packed nibbles. Both carry one fp16 scale.
 
-### Models
+![Byte budget](assets/torchless-byte-budget.png)
 
-Put both GGUFs under `torchless/models/` (git-ignored):
+*Figure 3.* Bytes read per decoded token for SmolLM2-1.7B, from the real GGUF tensor table. Q4_0 halves every component; the FFN is 70.6% of the stream either way.
 
-```bash
-mkdir -p models
-# SmolLM2-135M-Instruct Q8_0 (145 MB)
-curl -L -o models/smollm2-135m-q8_0.gguf \
-  https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct-GGUF/resolve/main/smollm2-135m-instruct-q8_0.gguf
-# MiniCPM5-2B Q8_0 (2.68 GB)
-curl -L -o models/minicpm5-2b-q8_0.gguf \
-  https://huggingface.co/openbmb/MiniCPM5-2B-GGUF/resolve/main/MiniCPM5-2B-Q8_0.gguf
-# SmolLM2-1.7B Q8_0 (1.82 GB) — speculative-decoding target
-curl -L -o models/smollm2-1.7b-q8_0.gguf \
-  https://huggingface.co/bartowski/SmolLM2-1.7B-Instruct-GGUF/resolve/main/SmolLM2-1.7B-Instruct-Q8_0.gguf
-# SmolLM2-1.7B-Instruct Q4_0 (965 MB) — uniform Q4_0 (tied Q4 embedding)
-curl -L -o models/smollm2-1.7b-q4_0.gguf \
-  https://huggingface.co/mukel/SmolLM2-1.7B-Instruct-GGUF/resolve/main/SmolLM2-1.7B-Instruct-Q4_0.gguf
-```
+![Memory roofline](assets/torchless-roofline.png)
 
-| file | bytes | sha256 |
-|---|---:|---|
-| `smollm2-135m-q8_0.gguf` | 144,811,360 | `5a139571…6bba83` |
-| `minicpm5-2b-q8_0.gguf` | 2,679,710,688 | `c5415f89…baba078` |
-| `smollm2-1.7b-q8_0.gguf` | 1,820,414,944 | `0c6e8955…3cfa2a` |
-| `smollm2-1.7b-q4_0.gguf` | 964,776,640 | `f96aa888…b016326` |
+*Figure 4.* Effective streaming bandwidth for torchless Q8_0/Q4_0 and llama.cpp CPU against the measured 18–21 GB/s read ceiling, and decode throughput for the same 1.7B model at Q8_0 and Q4_0.
 
-Full hashes: `5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83`
-and `c5415f8989bf88a8288f1b55a3cc371af53c07b0faa220a63bd7a990cfaba078`.
+![Thread scaling](assets/torchless-threads.png)
 
-## Result: decode throughput vs llama.cpp CPU (same laptop, same file)
+*Figure 5.* SmolLM2-135M Q8_0 decode vs llama.cpp at 1, 4, and 6 threads, and the isolated single-thread Q8_0 GEMV vs ggml `vec_dot`. The four-thread win is a systems win; single-core bandwidth is at parity on the largest streams.
 
-Machine: Intel i7-9750H (6 physical / 12 logical cores, AVX2 + F16C + FMA, no
-AVX-512), macOS x86_64. llama.cpp build `76f186d` (2026-11-19), CPU only
-(`GGML_METAL_DEVICES=0`, `-ngl 0`).
+![Speculative decoding](assets/torchless-spec-decode.png)
 
-SmolLM2-135M (143 MB working set per token):
+*Figure 6.* Speculative decode throughput for a 1.7B Q8_0 target with a 135M Q8_0 draft, and draft acceptance / tokens accepted per round. Acceptance decays with γ, and past γ ≈ 4 the batched verifier is compute-bound.
 
-| threads | torchless native | llama.cpp | ratio |
+## Measured
+
+| metric | value |
+|---|---:|
+| models | SmolLM2-135M, SmolLM2-1.7B, MiniCPM5-2B |
+| machine | i7-9750H, 6C/12T, macOS, AVX2 + F16C + FMA |
+| formats | Q8_0 and Q4_0, uniform per model |
+| greedy parity (per-step) | 64/64 (135M), 62/64 (2B) |
+| decode vs llama.cpp | 1.10–1.16× (135M, 4 threads) |
+| Q4_0 speedup over Q8_0 | 1.60× (1.7B: 16.53 vs 10.31 tok/s) |
+| Q4_0 parity vs llama.cpp | 32/32 |
+| effective Q8_0 stream | 18.8 GB/s |
+| effective Q4_0 stream | 15.9 GB/s |
+| speculative decode | ~1.25× at γ = 2, token-identical |
+| DRAM ceiling (laptop) | ~18–21 GB/s |
+
+## The block formats
+
+Q8_0 and Q4_0 are block formats, not per-tensor scales. Each block covers 32 consecutive weights and carries its own fp16 scale, so quantization error is bounded per 32 values and the decoder never materialises a dequantized copy of the tensor.
+
+| type | scale | payload | bytes / 32 weights | bytes / weight | bits / weight |
+|---|---|---:|---:|---:|---:|
+| Q8_0 | fp16 | 32 × int8 | 34 | 1.0625 | 8.5 |
+| Q4_0 | fp16 | 16 × packed nibble | 18 | 0.5625 | 4.5 |
+
+For Q8_0 the stored value is $w_i = d \cdot q_i$, where `d` is the fp16 block scale and `q_i` is signed int8; the kernel keeps everything in integer arithmetic until one float multiply per block. Q4_0 packs two values per byte and stores `q_i = nibble_i − 8`, so the nibble is already signed and no correction sum is needed. The arithmetic is cheaper per byte than Q8_0; the unpacking is not.
+
+## Where the bytes go
+
+Summed from the real SmolLM2-1.7B tensor table, per decoded token:
+
+| component | Q8_0 bytes | share | Q4_0 bytes | share |
+|---|---:|---:|---:|---:|
+| FFN (`gate`, `up`, `down`) | 1,283,457,024 | 70.6% | 679,477,248 | 70.6% |
+| Attention (`q`, `k`, `v`, `o`) | 320,864,256 | 17.6% | 169,869,312 | 17.6% |
+| Embedding / LM head | 213,909,504 | 11.8% | 113,246,208 | 11.8% |
+| F32 RMSNorm weights | 401,408 | 0.02% | 401,408 | 0.04% |
+| **Total** | **1,818,632,192** | **100%** | **962,994,176** | **100%** |
+
+Every linear weight is block-quantized, so the LM head is only 11.8% and the FFN is 70.6%. The largest stream is the one that is easiest to shrink — which is why Q4_0 is the next experiment, not a smarter attention kernel.
+
+## Memory roofline
+
+With batch size one, every token streams the full weight footprint exactly once. Throughput is not a FLOP problem:
+
+$$\text{tok/s} \approx \frac{\text{bandwidth}}{\text{bytes per token}}$$
+
+| engine | effective streaming | vs Q8_0 |
+|---|---|---:|
+| torchless Q8_0 | 18.8 GB/s (10.31 tok/s) | 1.00× |
+| torchless Q4_0 | 15.9 GB/s (16.53 tok/s) | **1.60×** |
+| llama.cpp CPU | ~15.2 GB/s | — |
+
+Measured DRAM read ceiling on this laptop: **18–21 GB/s**. Both engines sit within ~20% of the wall. The ~10–15% advantage is a tighter stream and less per-token overhead, not an algorithmic shortcut — a from-scratch engine can be at the memory wall and still be only modestly ahead of a mature, heavily optimised project.
+
+## Thread scaling — SmolLM2-135M vs llama.cpp
+
+Same file, same prompt:
+
+| threads | torchless | llama.cpp | ratio |
 |---:|---:|---:|---:|
 | 1 | 57.6 tok/s | 57.1 tok/s | 1.01× |
-| 4 | 120.9 tok/s | 104.5 tok/s | **1.16×** |
+| 4 | **120.9 tok/s** | **104.5 tok/s** | **1.16×** |
 | 6 | 106.2 tok/s | 103.6 tok/s | 1.03× |
 
-MiniCPM5-2B (≈2.4 GB working set per token):
+Four threads is the reproducible win (1.10–1.16× across sessions); single-thread and six-thread runs land at parity. On the 6-core/12-thread part, six workers add hyperthread contention and both engines regress. On MiniCPM5-2B (~2.4 GB/token), torchless is 6.7–7.2 tok/s vs llama.cpp 6.3–6.5 tok/s at four threads (~1.05–1.10×).
 
-| threads | torchless native | llama.cpp | ratio |
-|---:|---:|---:|---:|
-| 4 | 6.7–7.2 tok/s | 6.3–6.5 tok/s | ~1.05–1.10× |
+The microbenchmark separates the two stories. Isolated, one thread, no thread pool:
 
-- 135M rows are medians of 5 interleaved rounds, 64 greedy decode tokens,
-  prompt excluded, same prompt for both engines. The **4-thread** result is the
-  reproducible win: it held at 1.10–1.16× across sessions. Single-thread and
-  6-thread runs land at parity (1.01–1.03×); earlier 1.06×/1.22× figures were
-  background-load artifacts and are not claimed.
-- 4 threads is the sweet spot on this 6-core/12-thread part; 6 workers add
-  hyperthread contention and both engines regress.
-- Rounds alternate engines to share background-load noise. This is a shared
-  workstation; load average ranged from ~3 to ~16 during sessions, so absolute
-  numbers move a lot while interleaved ratios are more stable.
-
-## Memory roofline: this is the ceiling
-
-Decode streams every weight once per token, so it is bound by DRAM **read
-bandwidth**, not FLOPs. `bench_roofline.py` measures the machine's read
-bandwidth directly (`tools/roofline.c`, 256 MB buffer, median of 5) and turns
-each engine's tok/s into effective GB/s:
-
-| engine | effective streaming | of measured roofline |
-|---|---:|---:|
-| torchless native | **~17.2 GB/s** | ~80–95% |
-| llama.cpp CPU | ~15.2 GB/s | ~70–85% |
-| measured roofline | ~18–21 GB/s | — |
-
-- Both engines are within ~20% of the memory wall, and the ~1.1–1.16× speedup
-  is *exactly* this bandwidth-efficiency gap. There is no algorithmic trick —
-  just a tighter streaming kernel (8-row blocking, fused QKV/gate-up
-  dispatches) and less per-token overhead (no graph build, no sampler).
-- It also means **a larger single-stream win is not available on this
-  hardware**: you cannot beat the DRAM roofline. The honest headline is
-  "at the memory wall, ~10–15% closer than llama.cpp", not "10× faster".
-- The roofline drifts with thermals/background load, so the *absolute* effective
-  GB/s (~17.2 vs ~15.2) is more trustworthy than the percentage.
-
-```bash
-python3 bench_roofline.py --threads 4
-python3 bench_roofline.py --model models/minicpm5-2b-q8_0.gguf --threads 4
-```
-
-## Quantization: Q4_0 halves the bytes
-
-The roofline says the only way to go faster is to **read fewer bytes per
-weight**. Q4_0 stores 32 values in **18 bytes** (fp16 scale + 16 packed
-nibbles) instead of Q8_0's **34 bytes** — half the weight traffic. The kernel
-expands each packed byte to two signed nibbles in `[-8, 7]` (a 128→256-bit
-shuffle), then runs the *same* signed int8 dot as the Q8 path — no correction
-term, full 256-bit width.
-
-**Correctness.** `gguf.py` dequantizes Q4_0 exactly, the batched forward is
-bit-exact vs B single-token forwards (`0.00000` logit diff), and per-step greedy
-output matches llama.cpp on the same Q4_0 file **32/32** (`check_greedy.py
---c native`, no near-ties).
-
-**Measured (i7-9750H, 6 threads, 64 tokens, same engine and prompt):**
-
-| weights | file | tok/s | effective | vs Q8_0 |
-|---|---:|---:|---:|---:|
-| Q8_0 | 1.82 GB | 10.31 | 18.8 GB/s | 1.00× |
-| Q4_0 | 0.96 GB | **16.53** | 15.9 GB/s | **1.60×** |
-
-Interleaved against llama.cpp on the same Q4_0 file, the two engines track each
-other run-for-run (≈1.0×; we have seen llama.cpp report anywhere from ~14 to
-~20 tok/s purely from host load, and ours moves with it). The ~1.8× jump over
-Q8_0 is the *format*, not a kernel trick.
-
-**Why Q4 does not reach the Q8 bandwidth.** At one thread the Q4 GEMV streams
-**~6.2 GB/s** vs Q8's **~10 GB/s**: unpacking nibbles costs ~3× the arithmetic
-per byte, so Q4 is compute-bound before it is bandwidth-bound and does not scale
-to six threads as cleanly (15.9 vs 18.8 GB/s). llama.cpp closes this with
-four-row-repacked kernels; that is the remaining headroom, and it is a kernel
-change, not a different conclusion.
-
-```bash
-python3 bench_quant.py --threads 6 --n 64 --rounds 3
-python3 check_greedy.py --model models/smollm2-1.7b-q4_0.gguf --c native --n 32 --threads 6
-```
-
-**Q4 + speculative decoding does not compose well here.** With a Q4 target the
-batched verifier becomes compute-bound even sooner, so spec adds only **~1.05×**
-on top of Q4 (vs ~1.25× on Q8). The honest best single-stream number is **Q4_0
-plain: ~1.6× over Q8_0**; speculation is the better lever only while the
-verifier is still bandwidth-bound. Both results follow from the same roofline.
-
-## Speculative decoding: read the weights once, verify many tokens
-
-The roofline says single-stream decode is bound by DRAM bandwidth, because every
-token re-reads the whole model. The only way past that wall is to **read the
-weights less often**. Speculative decoding does exactly that: a small *draft*
-model proposes several tokens, and the big *target* model verifies all of them
-in **one batched weight pass**. With greedy acceptance the output is
-**token-identical** to the target's own greedy decode — it is an exact
-acceleration, not an approximation.
-
-- draft: `SmolLM2-135M` Q8_0 (same tokenizer/vocab as the target — required)
-- target: `SmolLM2-1.7B` Q8_0
-- verifier: `q8_forward_batch()` — a batched Q8_0 GEMM that loads each weight
-  block once and dots it against all `B` input rows (`GEN_GEMM_FAST(2..8)`).
-
-**Correctness.** The batched forward is *bit-exact* against `B` single-token
-forwards (`check_batch.py`: max |logit diff| `0.00000`, 0 argmax mismatches on
-135M and 2B). The speculative decoder then matches the target's plain greedy
-stream **64/64** tokens at every gamma tested. Greedy speculative decoding is
-exact, and the measurement confirms it.
-
-**Measured (i7-9750H, 6 threads, 1.7B target + 135M draft, 64 tokens):**
-
-| gamma | tok/s | vs plain | draft acceptance | tokens/round | parity |
-|---:|---:|---:|---:|---:|---:|
-| 2 | 10.98 | **1.24×** | 70.3% | 1.73 | 64/64 |
-| 3 | 10.87 | 1.23× | 60.3% | 2.21 | 64/64 |
-| 4 | 9.24 | 1.13× | 46.9% | 2.37 | 64/64 |
-| 6 | 7.98 | 0.98× | 38.5% | 2.46 | 64/64 |
-
-Plain greedy target on the same run: **8.83 tok/s**. Run-to-run range on this
-shared host is ~1.2–1.4×; acceptance and parity are exact, timing drifts with
-background load.
-
-**Why it is ~1.3× and not 3×.** Two measured facts cap it:
-
-1. **Acceptance.** The 135M draft only agrees with the 1.7B target ~60–70% of
-   the time, and acceptance decays fast with gamma (70% → 60% → 47% → 38%).
-   Tokens per round is therefore ~2, not ~6.
-2. **The verifier goes compute-bound.** A single token is bandwidth-bound
-   (92 ms ≈ 20 GB/s, i.e. the roofline). Batching helps per *token* (B=4 is
-   0.41× the per-token cost) but the *round* cost still grows (B=4 = 1.64×,
-   B=6 = 2.19× of one token). Past B≈4 the CPU is doing arithmetic, not
-   waiting on memory, so a bigger gamma costs more than it saves.
-
-The honest ceiling on this hardware is therefore ~1.4–1.6×, not the 2–3× you
-see on GPUs (where the batch stays bandwidth-bound to much larger B, and a
-same-family draft accepts far more often). A third-party 360M draft was tried
-and was *worse* (≈40% acceptance — a different training recipe), so the 135M
-stays.
-
-**Same-machine comparison.** llama.cpp has its own speculative decoder
-(`-md` / `--spec-draft-n-max`). On these exact models it runs at 9.0 / 7.4 /
-8.6 tok/s for gamma 3 / 5 / 8 — i.e. **slower than its own plain 9.5 tok/s**.
-The regime caps it for everyone; torchless still gets a real ~1.25× because the
-batched verifier is a single fused pass with no graph rebuild.
-
-```bash
-# build, then:
-python3 spec_decode.py --target models/smollm2-1.7b-q8_0.gguf \
-    --draft models/smollm2-135m-q8_0.gguf --n 64 --gammas 2,3,4 --threads 6
-python3 bench_batch_cost.py --model models/smollm2-1.7b-q8_0.gguf --threads 6
-python3 check_batch.py --model models/smollm2-1.7b-q8_0.gguf
-```
-
-## Kernel microbenchmark (isolated, single thread)
-
-Where does the 4-thread win come from? `kernels/microbench.c` compares the two
-inner loops directly on the same Q8_0 matrix, one thread, with no thread pool
-or model overhead. ggml's Q8_0 `vec_dot` processes one output row per call
-(`nrc == 1`), so looping it over rows *is* ggml's single-thread GEMV inner loop.
-
-| shape | size | ours | ggml | ratio |
+| shape | size | torchless | ggml | ratio |
 |---|---:|---:|---:|---:|
 | cache-resident | 1.1 MB | 15.5 GB/s | 12.3 GB/s | **1.25×** |
 | 2B attention | 4.5 MB (L3) | 11.6 GB/s | 10.1 GB/s | **1.15×** |
 | 135M LM head | 30 MB | 6.4 GB/s | 6.7 GB/s | ~0.95× |
 | DRAM stream | 71 MB | 6.3 GB/s | 6.9 GB/s | ~0.91× |
 
-- **Compute/cache-bound:** the 8-row block wins 1.15–1.27× by sharing the x
-  load and quantization across 8 rows and giving the core more independent
-  work (ILP).
-- **Bandwidth-bound:** both engines saturate the memory bus, so it is parity
-  (ours runs a few percent slower on the largest streams). No kernel beats
-  DRAM bandwidth.
-- So the full-model 4-thread win is a **systems** win — persistent thread
-  pool, spin-then-block barrier, fused QKV / gate-up dispatches, and no
-  per-token graph build or sampler — not extra single-core bandwidth. That is
-  also why the advantage appears at 4 threads rather than 1.
+When the matrix fits in cache, the 8-row block wins by sharing the activation load and quantization across eight rows. When the matrix is a DRAM stream, both engines saturate the bus and the 5–9% deficit on the largest streams is real. The full-model four-thread win is therefore a systems result — persistent thread pool, spin-then-block barrier, fused dispatches — not a faster single-core dot product.
 
-Reproduce:
+## Q4_0 — halving the bytes
 
-```bash
-clang -O3 -mavx2 -mf16c -mfma -o /tmp/mb kernels/microbench.c kernels/q8_gemv.c \
-  ../llama.cpp/build/bin/libggml-cpu.dylib ../llama.cpp/build/bin/libggml-base.dylib \
-  ../llama.cpp/build/bin/libggml.dylib -Wl,-rpath,$PWD/../llama.cpp/build/bin -lm -lpthread
-/tmp/mb
-```
+Q4_0 stores the same 32 values in 18 bytes instead of 34:
 
-## Correctness vs llama.cpp
+| weights | file | decode | effective | vs Q8_0 |
+|---|---:|---:|---:|---:|
+| Q8_0 | 1.82 GB | 10.31 tok/s | 18.8 GB/s | 1.00× |
+| Q4_0 | **0.96 GB** | **16.53 tok/s** | 15.9 GB/s | **1.60×** |
 
-Per-step greedy check: feed each llama.cpp token back into the engine and
-compare the next-token argmax (isolates per-step correctness from error
-accumulation).
+This is the format, not a kernel trick. Q4_0 becomes compute-bound before bandwidth-bound (nibble unpack costs ~3× the arithmetic per byte), so it does not scale to six threads as cleanly. The honest best single-stream number is **plain Q4_0 at ~1.6× over Q8_0**. llama.cpp closes part of the gap with four-row-repacked kernels; that is the remaining headroom, and it is a kernel change, not a different conclusion.
 
-```
-$ python3 check_greedy.py --n 64 --c native --threads 6            # 135M
-RESULT matches=64/64 near_ties(<0.01)=1 first_div=None
+## Speculative decoding — read the weights once, verify many tokens
 
-$ python3 check_greedy.py --model models/minicpm5-2b-q8_0.gguf \
-      --n 64 --c native --threads 4                               # 2B
-RESULT matches=62/64 near_ties(<0.01)=0 first_div=17
-```
+A SmolLM2-135M Q8_0 draft proposes tokens; the SmolLM2-1.7B Q8_0 target verifies them in one batched weight pass. With greedy acceptance the output is **token-identical** to the target's own greedy decode — an exact acceleration, not an approximation.
 
-- **135M: 64/64.** The single near-tie is a top-2 margin < 0.01; the pure-NumPy
-  oracle hits the same one. Free-running (no oracle feedback) gives 56/64 for
-  both engines, diverging at step 55 on that near-tie.
-- **2B: 62/64.** The two divergences are steps 17 and 19, where the reference
-  top-2 margins are 0.123 and 0.081. Our per-logit error is ~0.1 (first-step
-  logits: identical top-5, max abs diff 0.237 over 130,560 logits), so these
-  are precision drift across 42 layers at genuinely close calls, not logic
-  errors. Kernel-level error is much smaller: per-tensor GEMV vs an exact fp32
-  dequant matmul is ~0.02 max, and the two integer kernels agree to ~1e-6.
+| γ | tok/s | vs plain | acceptance | tokens / round | parity |
+|---:|---:|---:|---:|---:|---:|
+| 2 | 10.98 | **1.24×** | 70.3% | 1.73 | 64/64 |
+| 3 | 10.87 | 1.23× | 60.3% | 2.21 | 64/64 |
+| 4 | 9.24 | 1.13× | 46.9% | 2.37 | 64/64 |
+| 6 | 7.98 | 0.98× | 38.5% | 2.46 | 64/64 |
 
-The claim is *per-step greedy parity*, not bit-exact logits.
+Plain greedy target: 8.83 tok/s. The honest ceiling on this hardware is ~1.4–1.6×, not the 2–3× seen on GPUs: draft acceptance decays with γ, and the verifier goes compute-bound past B ≈ 4. On a **Q4_0 target** speculation adds only ~1.05× on top of Q4, versus ~1.25× on Q8 — Q4 and speculation do not compose well here.
 
-## What the kernel does
+## Correctness
 
-`kernels/q8_gemv.c`, ~900 lines of C + intrinsics:
+| check | result |
+|---|---|
+| SmolLM2-135M per-step greedy | **64/64**; one near-tie, top-2 margin < 0.01 |
+| MiniCPM5-2B per-step greedy | **62/64**; divergences at steps 17, 19 |
+| batched forward vs B single-token forwards | bit-exact, max logit diff `0.00000`, 0 argmax mismatches |
+| speculative decode (γ = 2, 3, 4, 6) | **64/64** |
+| Q4_0 vs llama.cpp (same file) | **32/32**, no near-ties |
+| kernel vs exact fp32 dequant | ~0.02 max per tensor; integer kernels agree to ~1e-6 |
 
-1. **Q8_0 GEMV, 8 rows at a time.** A block is 2-byte fp16 scale + 32 int8.
-   Blocking 8 output rows lets one load of `x` feed 8 weight rows.
-2. **`vpmaddubsw` on full 8-bit data.** Instead of widening int8→int16 twice per
-   block, use the sign trick:
-   `ax = |x|`, `sy = w * sign(x)`, then `maddubs(ax, sy) == x·w` pairwise
-   (the same trick llama.cpp uses for AVX2). `vpmaddwd` folds pairs to int32;
-   one `fmadd` applies `d_w * scale_x` per block.
-3. **AVX2 x-quantization**, round-to-nearest-even, into a reusable scratch
-   buffer (no per-call malloc).
-4. **Fused dispatches.** Q/K/V share one input, so they are one batched kernel
-   call (x quantized once); same for gate/up.
-5. **Persistent thread pool with a spin-then-block barrier.** Decode issues
-   ~120 dispatches/token; replacing the pthread condvar barrier with an atomic
-   generation counter + `pause` spins took the engine from ~35 to ~110 tok/s.
-   The barrier spins briefly and then *blocks*; it never proceeds with partial
-   results when a worker is descheduled.
-6. **Contiguous per-layer KV cache**, written in place (no `concatenate`).
-7. Everything else (RMSNorm, RoPE, GQA softmax attention, SiLU, embedding row
-   dequant, LM head) is AVX2 or tight scalar code in the same file, so Python
-   is out of the per-token loop.
-8. **Untied LM head.** If `output.weight` exists it is used for the final
-   projection; otherwise the engine falls back to tied `token_embd.weight`.
-   Large embedding tables are dequantized per row on demand, so a 130k-vocab
-   model does not need a multi-GB fp32 copy.
+The claim is **per-step greedy parity**, not bit-exact logits. On the 2B model the two divergences are low-margin near-ties (reference top-2 margins 0.123 and 0.081) caused by precision drift across 42 layers, not a logic error. The batched verifier is stronger: it is bit-exact against B separate single-token forwards, which is why speculative decoding reproduces the target's greedy stream exactly.
 
-Memory read per token: ~143 MB for 135M (113 MB blocks + 30 MB LM head) and
-~2.4 GB for the 2B model.
-
-## Reproduce
-
-One-shot (builds, then runs whatever is available; skips missing pieces):
+## Quick start
 
 ```bash
-cd torchless
-./reproduce.sh                 # or: PYTHON=/usr/local/bin/python3 ./reproduce.sh
-```
-
-Or step by step:
-
-```bash
-cd torchless
-
-# 1. build the native kernel
+# build the native kernel (macOS; Linux: -shared -fPIC -o kernels/libq8.so)
 clang -O3 -mavx2 -mf16c -mfma -dynamiclib -o kernels/libq8.dylib \
-      kernels/q8_gemv.c -lm -lpthread          # Linux: -shared -fPIC -o libq8.so
+      kernels/q8_gemv.c -lm -lpthread
 
-# 2. correctness (needs /tmp/ref built from tools/ref.c, see below)
+# correctness
 python3 check_greedy.py --n 64 --c native --threads 6
 python3 check_greedy.py --model models/minicpm5-2b-q8_0.gguf \
         --n 64 --c native --threads 4
+python3 check_batch.py --model models/smollm2-1.7b-q8_0.gguf
 
-# 3. head-to-head vs llama.cpp (CPU only, same prompt and token count)
+# decode vs llama.cpp, roofline, and the Q4_0 comparison
 python3 bench_vs_llamacpp.py --threads 4 --rounds 5
-python3 bench_vs_llamacpp.py --model models/minicpm5-2b-q8_0.gguf \
-        --threads 4 --rounds 3
+python3 bench_roofline.py --threads 4
+python3 bench_quant.py --threads 6 --n 64 --rounds 3
+
+# speculative decoding
+python3 spec_decode.py --target models/smollm2-1.7b-q8_0.gguf \
+    --draft models/smollm2-135m-q8_0.gguf --n 64 --gammas 2,3,4 --threads 6
 ```
 
-`/tmp/ref` (libllama ground truth for tokenize / dump logits / greedy gen):
+There is also a one-shot `./reproduce.sh` that builds, runs the available correctness checks, and then runs the benchmarks, skipping whatever is missing rather than failing the whole run.
+
+### Models
+
+Put the GGUFs under `torchless/models/` (git-ignored):
 
 ```bash
-clang -O2 -o /tmp/ref tools/ref.c -I ../llama.cpp/include -I ../llama.cpp/ggml/include \
-  ../llama.cpp/build/bin/libllama.dylib ../llama.cpp/build/bin/libggml.dylib \
-  ../llama.cpp/build/bin/libggml-base.dylib -Wl,-rpath,$PWD/../llama.cpp/build/bin
+mkdir -p models
+curl -L -o models/smollm2-135m-q8_0.gguf \
+  https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct-GGUF/resolve/main/smollm2-135m-instruct-q8_0.gguf
+curl -L -o models/smollm2-1.7b-q8_0.gguf \
+  https://huggingface.co/bartowski/SmolLM2-1.7B-Instruct-GGUF/resolve/main/SmolLM2-1.7B-Instruct-Q8_0.gguf
+curl -L -o models/smollm2-1.7b-q4_0.gguf \
+  https://huggingface.co/mukel/SmolLM2-1.7B-Instruct-GGUF/resolve/main/SmolLM2-1.7B-Instruct-Q4_0.gguf
+curl -L -o models/minicpm5-2b-q8_0.gguf \
+  https://huggingface.co/openbmb/MiniCPM5-2B-GGUF/resolve/main/MiniCPM5-2B-Q8_0.gguf
 ```
 
-> Note: `dump` uses a roomy context and reads the last output. Passing a tiny
-> `n_ctx` and an absolute output index makes some llama.cpp builds return stale
-> logits for this model; the harness in `tools/ref.c` is fixed accordingly.
+| file | bytes | sha256 |
+|---|---:|---|
+| `smollm2-135m-q8_0.gguf` | 144,811,360 | `5a139571…6bba83` |
+| `smollm2-1.7b-q8_0.gguf` | 1,820,414,944 | `0c6e8955…3cfa2a` |
+| `smollm2-1.7b-q4_0.gguf` | 964,776,640 | `f96aa888…b016326` |
+| `minicpm5-2b-q8_0.gguf` | 2,679,710,688 | `c5415f89…baba078` |
 
 ## Files
 
 | file | role |
 |---|---|
-| `kernels/q8_gemv.c` | AVX2 **Q8_0 + Q4_0** GEMV + batched GEMM + full C forward + thread pool |
+| `kernels/q8_gemv.c` | AVX2 Q8_0/Q4_0 GEMV + batched GEMM + full C forward + thread pool |
 | `kernels/microbench.c` | isolated single-thread GEMV vs ggml `vec_dot` |
-| `kernels/q8lib.py` | ctypes binding (`gemv`, `gemv_batch`, `Fwd`, `forward_batch`, `set_wtype`, `set_threads`) |
-| `model.py` | NumPy forward (oracle) + cached decode path + `lazy=True` metadata-only mode |
+| `gguf.py` | GGUF v2/v3 parser (F32/F16/BF16/Q8_0/Q4_0, mmap, row dequant) |
 | `engine.py` | Q8_0 GEMV/GEMM, C or NumPy backend |
 | `spec_decode.py` | greedy speculative decoder (draft propose → batched verify → exact accept) |
-| `check_batch.py` | batched-forward vs single-token parity (bit-exact) |
-| `bench_batch_cost.py` | per-token cost of B=1..8 batched forward (the spec premise) |
-| `prompt_sweep.py` | acceptance rate across prompts and gamma |
-| `check_greedy.py` | per-step greedy parity vs libllama |
-| `bench_vs_llamacpp.py` | interleaved decode benchmark vs llama.cpp |
-| `bench_quant.py` | same-engine Q8_0 vs Q4_0 decode benchmark (the quant headline) |
+| `model.py` | NumPy forward oracle + cached decode path |
 | `demo.py` | live roofline demo: per-token GB/s vs measured DRAM ceiling |
-| `probe_gguf_remote.py` | inspect a remote GGUF's tensor types over HTTP Range (no download) |
-| `gguf.py` | GGUF v2/v3 parser (F32/F16/BF16/**Q8_0/Q4_0**, mmap, row dequant) |
-| `tools/ref.c` | libllama reference harness |
-| `tools/roofline.c` | DRAM read-bandwidth measurement |
-| `tools/gemm_micro.c` | batched-GEMM physics microbench (K sequential vs 1 batched pass) |
-| `bench_roofline.py` | effective GB/s and % of roofline per engine |
 | `reproduce.sh` | build + smoke + parity + bench + microbench |
+| `assets/` | figures (PNG) |
 
 ## Scope and caveats
 
-- **Decode** is the claim. Prompt prefill now has a batched C path
-  (`q8_forward_batch`) but the benchmark numbers above are decode-only.
-- **The native C engine needs a uniform quant type**: every weight matrix must
-  be Q8_0 *or* Q4_0 (the target GGUFs are; mixed-type files are rejected in
-  `Fwd`). Norms stay F32. The NumPy oracle path handles any supported type.
-- Speculative decoding is exact for **greedy** sampling and token-identical to
-  the target's greedy decode. It is not wired into the interactive sampler.
-- The C fast path uses int8-quantized activations (`x`), so logits differ from
-  the fp32 oracle by ~0.2–0.9 max depending on model depth. Greedy argmax is
-  unchanged over 64 tokens on the 135M model and 62/64 on the 2B model.
-- Measured on one laptop CPU under variable background load. No GPU, no
-  server-class hardware.
-- Free-running 64/64 vs llama.cpp is not claimed for either model: the
-  divergences are genuine low-margin near-ties in the model, and both this
-  engine and the NumPy oracle flip some of them.
+- **Decode is the claim.** Prompt prefill has a batched C path (`q8_forward_batch`) but the benchmark numbers are decode-only, batch one, greedy, one sequence.
+- The native C engine needs a **uniform quant type**: every weight matrix Q8_0 or Q4_0; norms stay F32. Mixed-type GGUFs are rejected.
+- Activations are int8-quantized, so logits differ from the fp32 oracle by ~0.2–0.9 max depending on depth; greedy argmax is unchanged over 64 tokens on 135M and 62/64 on 2B.
+- Measured on one laptop CPU under variable background load. No GPU, no server hardware; the kernel requires AVX2 + F16C + FMA. Treat absolute tok/s as ±20%.
+- Free-running 64/64 is not claimed; the remaining divergences are genuine low-margin near-ties, and both this engine and the NumPy oracle flip some of them.
+
+## Why
+
+Single-token decode is a streaming problem: one token reads the whole model once. Getting close to the DRAM roofline is mostly a matter of reading fewer bytes, issuing fewer barriers, and not rebuilding a graph per token. torchless is the small, inspectable version of that idea — real GGUF blocks, a real AVX2 kernel, a real forward pass, and measurements that state where the engine wins, where it ties, and where it loses.
+
+---
+
+*Measured on an i7-9750H (6C/12T, macOS, AVX2 + F16C + FMA) against llama.cpp build `76f186d`, CPU only, `-ngl 0`. Greedy decoding only. Full write-up: [Torchless on the LLM Inference Blog](https://yuvrajsinghbhadoria2.github.io/llm-inference-blog/torchless/).*
