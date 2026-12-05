@@ -232,6 +232,12 @@ curl -L -o models/minicpm5-2b-q8_0.gguf \
 - Measured on one laptop CPU under variable background load. No GPU, no server hardware; the kernel requires AVX2 + F16C + FMA. Treat absolute tok/s as ±20%.
 - Free-running 64/64 is not claimed; the remaining divergences are genuine low-margin near-ties, and both this engine and the NumPy oracle flip some of them.
 
+## Evidence and limits (what to trust)
+
+- **Measured:** greedy parity (`check_greedy.py`), bit-exact batched-vs-single forward (`check_batch.py`), tok/s and effective GB/s (`bench_vs_llamacpp.py`, `bench_roofline.py`, `bench_quant.py`), and microbench GEMV vs ggml (`kernels/microbench.c`).
+- **Not claimed:** bit-exact logits vs fp32 oracle, server-class throughput, multi-sequence serving, prompt prefill throughput, or speedups beyond this machine/config.
+- **Repro commands:** see Quick start and `./reproduce.sh`. The blog note links the same measurements: https://yuvrajsinghbhadoria2.github.io/llm-inference-blog/torchless/
+
 ## Why
 
 Single-token decode is a streaming problem: one token reads the whole model once. Getting close to the DRAM roofline is mostly a matter of reading fewer bytes, issuing fewer barriers, and not rebuilding a graph per token. torchless is the small, inspectable version of that idea — real GGUF blocks, a real AVX2 kernel, a real forward pass, and measurements that state where the engine wins, where it ties, and where it loses.
